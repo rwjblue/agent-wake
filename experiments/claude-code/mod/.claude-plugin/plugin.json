@@ -1,0 +1,9 @@
+{
+  "name": "wake-probe",
+  "version": "0.1.0",
+  "description": "Minimal repeatable capability probe for Agent Wake AW-03 on the Claude Code CLI",
+  "author": {
+    "name": "agent-wake"
+  },
+  "license": "MIT"
+}
