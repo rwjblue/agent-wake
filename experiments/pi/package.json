@@ -1,0 +1,16 @@
+{
+  "name": "agent-wake-pi-probe",
+  "private": true,
+  "type": "module",
+  "description": "Repeatable capability probes for Pi open-chat wake and closed-session resume (AW-01)",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "probe": "node --test probe.test.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "typebox": "1.3.27"
+  }
+}
