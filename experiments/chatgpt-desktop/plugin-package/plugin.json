@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "agent-wake-chatgpt-probe",
+  "version": "0.1.0",
+  "description": "Disposable AW-17 capability probe for ChatGPT desktop chat (local stdio MCP pull and metadata inspection).",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Agent Wake Probe (AW-17)",
+        "shortDescription": "Disposable local MCP probe for ChatGPT desktop wake research",
+        "developerName": "Agent Wake Research",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write"]
+      }
+    }
+  }
+}
