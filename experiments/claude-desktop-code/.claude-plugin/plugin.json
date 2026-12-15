@@ -1,0 +1,12 @@
+{
+  "name": "aw20-desktop-probe",
+  "version": "0.1.0",
+  "description": "Disposable local probe mod for AW-20: Claude Desktop Code tab wake, lifecycle, surface, and draft behavior.",
+  "author": {
+    "name": "agent-wake"
+  },
+  "license": "MIT",
+  "engines": {
+    "claude-code": ">=2.1.335"
+  }
+}
