@@ -1,0 +1,419 @@
+{
+  "fixture_id": "trace-duplicate-publish",
+  "protocol_version": 1,
+  "transport_mode": "cli_direct",
+  "description": "Canonical RFC 8785 (JCS) publish digest vectors: lost reply + identical retry, reordered JSON keys, policy-only conflict, payload change conflict, two independent recipients, post-ACK retry preserving acked_at, concurrent first-insert race, and expired dedupe-floor quarantine.",
+  "canonicalization_vector": {
+    "algorithm": "RFC 8785 (JCS) compact UTF-8 JSON of immutable { event, requested_policy, target_scope } hashed with lowercase hex SHA-256",
+    "canonical_jcs_bytes_base": "{\"event\":{\"details\":{\"passed_count\":12,\"total_count\":12},\"kind\":\"checks_passed\",\"occurred_at\":\"2026-12-15T18:59:58Z\",\"subject_ref\":\"build-target:payments/change-42\",\"summary\":\"All 12 required checks passed on revision abc1234\"},\"requested_policy\":\"wake_if_open\",\"target_scope\":{\"kind\":\"consumer\"}}",
+    "canonical_sha256_base": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+    "canonical_sha256_policy_only_inbox": "0a4481cf8f736c3bda3768e134e068280912ea10b0b05ec2a2aff2fe375ed9f4",
+    "canonical_sha256_payload_changed": "1e811031fdc5a8fdec7ff5af2c7ff93070f46f9bac53ab2da8e456282da0e05e"
+  },
+  "steps": [
+    {
+      "step": 1,
+      "timestamp": "2026-12-15T19:00:00Z",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": [
+          "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+          "pi:02b38ce4-03b3-831b-cc61-380914926ec6"
+        ]
+      },
+      "summary": "Initial publish commits delivery #201 durably, but client connection drops before receiving the response.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "checks_passed",
+          "occurred_at": "2026-12-15T18:59:58Z",
+          "subject_ref": "build-target:payments/change-42",
+          "summary": "All 12 required checks passed on revision abc1234",
+          "details": {
+            "passed_count": 12,
+            "total_count": 12
+          }
+        }
+      },
+      "fault_injected": "reply_lost_after_commit",
+      "assertions": {
+        "committed_delivery_id": 201,
+        "committed_event_id": "evt_01j9k9a201",
+        "committed_canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36"
+      }
+    },
+    {
+      "step": 2,
+      "timestamp": "2026-12-15T19:00:02Z",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "summary": "Producer retries with reordered JSON keys inside event and details; RFC 8785 canonicalization produces identical canonical_sha256 and returns original receipt.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "wake_if_open",
+        "event": {
+          "summary": "All 12 required checks passed on revision abc1234",
+          "details": {
+            "total_count": 12,
+            "passed_count": 12
+          },
+          "subject_ref": "build-target:payments/change-42",
+          "occurred_at": "2026-12-15T18:59:58Z",
+          "kind": "checks_passed"
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "delivery_id": 201,
+        "event_id": "evt_01j9k9a201",
+        "producer_namespace": "ci-watch",
+        "requested_policy": "wake_if_open",
+        "effective_policy": "wake_if_open",
+        "canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+        "duplicate": true
+      },
+      "assertions": {
+        "extra_wakes_triggered": 0
+      }
+    },
+    {
+      "step": 3,
+      "timestamp": "2026-12-15T19:00:04Z",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "summary": "Policy-only conflict: identical event payload submitted with policy changed from wake_if_open to inbox_only (or vice versa) MUST fail with idempotency_conflict without mutating or waking.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "inbox_only",
+        "event": {
+          "kind": "checks_passed",
+          "occurred_at": "2026-12-15T18:59:58Z",
+          "subject_ref": "build-target:payments/change-42",
+          "summary": "All 12 required checks passed on revision abc1234",
+          "details": {
+            "passed_count": 12,
+            "total_count": 12
+          }
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "idempotency_conflict",
+          "retryable": false,
+          "message": "Idempotency key 'ci-run:98765:checks_passed' was already committed for consumer 'pi:01a27bd3-92a2-720a-bb50-27f803815db5' with a different canonical digest (policy mismatch).",
+          "details": {
+            "existing_delivery_id": 201,
+            "existing_canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+            "incoming_canonical_sha256": "0a4481cf8f736c3bda3768e134e068280912ea10b0b05ec2a2aff2fe375ed9f4"
+          }
+        }
+      },
+      "assertions": {
+        "original_row_mutated": false,
+        "extra_wakes_triggered": 0
+      }
+    },
+    {
+      "step": 4,
+      "timestamp": "2026-12-15T19:00:05Z",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "summary": "Payload-change conflict: same idempotency_key reused with different event fields fails with idempotency_conflict.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "checks_failed",
+          "occurred_at": "2026-12-15T19:00:04Z",
+          "subject_ref": "build-target:payments/change-42",
+          "summary": "1 check failed on revision def5678",
+          "details": {
+            "passed_count": 11,
+            "total_count": 12
+          }
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "idempotency_conflict",
+          "retryable": false,
+          "message": "Idempotency key 'ci-run:98765:checks_passed' was already committed for consumer 'pi:01a27bd3-92a2-720a-bb50-27f803815db5' with a different canonical digest.",
+          "details": {
+            "existing_delivery_id": 201,
+            "existing_canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+            "incoming_canonical_sha256": "1e811031fdc5a8fdec7ff5af2c7ff93070f46f9bac53ab2da8e456282da0e05e"
+          }
+        }
+      }
+    },
+    {
+      "step": 5,
+      "timestamp": "2026-12-15T19:00:06Z",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:02b38ce4-03b3-831b-cc61-380914926ec6"]
+      },
+      "summary": "Two recipients: publishing the exact same idempotency_key to a second consumer_id creates an independent delivery_id (#202) and per-recipient event_id.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:02b38ce4-03b3-831b-cc61-380914926ec6",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "checks_passed",
+          "occurred_at": "2026-12-15T18:59:58Z",
+          "subject_ref": "build-target:payments/change-42",
+          "summary": "All 12 required checks passed on revision abc1234",
+          "details": {
+            "passed_count": 12,
+            "total_count": 12
+          }
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "delivery_id": 202,
+        "event_id": "evt_01j9k9a202",
+        "producer_namespace": "ci-watch",
+        "requested_policy": "wake_if_open",
+        "effective_policy": "wake_if_open",
+        "canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+        "duplicate": false
+      }
+    },
+    {
+      "step": 6,
+      "timestamp": "2026-12-15T19:10:00Z",
+      "transport": "cli_direct",
+      "initial_state": {
+        "delivery_201_acked_at": "2026-12-15T19:05:00Z"
+      },
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "summary": "Post-ACK duplicate retry returns the original receipt (duplicate: true) and preserves the original acked_at timestamp without re-opening or waking.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:98765:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "checks_passed",
+          "occurred_at": "2026-12-15T18:59:58Z",
+          "subject_ref": "build-target:payments/change-42",
+          "summary": "All 12 required checks passed on revision abc1234",
+          "details": {
+            "passed_count": 12,
+            "total_count": 12
+          }
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "delivery_id": 201,
+        "event_id": "evt_01j9k9a201",
+        "producer_namespace": "ci-watch",
+        "requested_policy": "wake_if_open",
+        "effective_policy": "wake_if_open",
+        "canonical_sha256": "d2776120fd4b2ce6355e7379ef34a7874fb1ad8c88ffcf1767a69c7245555c36",
+        "duplicate": true
+      },
+      "assertions": {
+        "delivery_201_acked_at_unchanged": "2026-12-15T19:05:00Z",
+        "extra_wakes_triggered": 0
+      }
+    },
+    {
+      "step": 7,
+      "timestamp": "2026-12-15T19:15:00Z",
+      "transport": "cli_direct",
+      "initial_state": {
+        "dedupe_retained_since": "2026-11-15T18:00:00Z",
+        "matching_receipt_exists": false
+      },
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "ci-watch",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "summary": "Expired dedupe-floor retry: unmatched event whose occurred_at predates dedupe_retained_since is quarantined to effective_policy inbox_only instead of firing a fresh wake.",
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "ci-run:10001:checks_passed",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "checks_passed",
+          "occurred_at": "2026-10-01T12:00:00Z",
+          "subject_ref": "build-target:payments/change-1",
+          "summary": "Old check run retried past 30-day dedupe floor",
+          "details": {}
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "delivery_id": 203,
+        "event_id": "evt_01j9k9a203",
+        "producer_namespace": "ci-watch",
+        "requested_policy": "wake_if_open",
+        "effective_policy": "inbox_only",
+        "quarantine_reason": "expired_dedupe_quarantined",
+        "canonical_sha256": "976c1620d1b1332a81b03bdc04fcef1e088e1e72dc9fe9bbf85cd76e70bf961d",
+        "duplicate": false
+      },
+      "assertions": {
+        "wake_status": "not_eligible",
+        "extra_wakes_triggered": 0
+      }
+    },
+    {
+      "step": 8,
+      "timestamp": "2026-12-15T19:20:00Z",
+      "transport": "cli_direct",
+      "summary": "Simultaneous concurrent first-insert race on the same unique key serializes cleanly in SQLite: contender A commits duplicate: false and contender B receives duplicate: true with the exact same delivery_id.",
+      "concurrent_contenders": [
+        {
+          "contender": "A",
+          "caller_context": {
+            "boundary": "registered_producer",
+            "producer_namespace": "ci-watch",
+            "policy_ceiling": "wake_if_open",
+            "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+          },
+          "request": {
+            "protocol_version": 1,
+            "op": "events.publish",
+            "wake_profile": "default",
+            "idempotency_key": "ci-run:98770:checks_passed",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "policy": "wake_if_open",
+            "event": {
+              "kind": "checks_passed",
+              "occurred_at": "2026-12-15T19:19:59Z",
+              "subject_ref": "build-target:payments/change-43",
+              "summary": "Checks passed — café ✓",
+              "details": {
+                "passed_count": 12,
+                "total_count": 12
+              }
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "delivery_id": 204,
+            "event_id": "evt_01j9k9a204",
+            "producer_namespace": "ci-watch",
+            "requested_policy": "wake_if_open",
+            "effective_policy": "wake_if_open",
+            "canonical_sha256": "0176e7775444a08001c70e2a55a6396829a326cf59c4402a35987909923345a0",
+            "duplicate": false
+          }
+        },
+        {
+          "contender": "B",
+          "caller_context": {
+            "boundary": "registered_producer",
+            "producer_namespace": "ci-watch",
+            "policy_ceiling": "wake_if_open",
+            "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+          },
+          "request": {
+            "protocol_version": 1,
+            "op": "events.publish",
+            "wake_profile": "default",
+            "idempotency_key": "ci-run:98770:checks_passed",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "policy": "wake_if_open",
+            "event": {
+              "kind": "checks_passed",
+              "occurred_at": "2026-12-15T19:19:59Z",
+              "subject_ref": "build-target:payments/change-43",
+              "summary": "Checks passed — café ✓",
+              "details": {
+                "passed_count": 12,
+                "total_count": 12
+              }
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "delivery_id": 204,
+            "event_id": "evt_01j9k9a204",
+            "producer_namespace": "ci-watch",
+            "requested_policy": "wake_if_open",
+            "effective_policy": "wake_if_open",
+            "canonical_sha256": "0176e7775444a08001c70e2a55a6396829a326cf59c4402a35987909923345a0",
+            "duplicate": true
+          }
+        }
+      ],
+      "assertions": {
+        "rows_inserted": 1
+      }
+    }
+  ]
+}
