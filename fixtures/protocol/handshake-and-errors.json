@@ -1,0 +1,470 @@
+{
+  "fixture_id": "handshake-and-errors",
+  "protocol_version": 1,
+  "transport_mode": "mixed",
+  "description": "Bootstrap hello negotiation, store_health vs daemon_phase states (offline, paused, uninitialized, updating, unavailable), fail-closed versioning/corruption/mismatch errors, authority rejections, timers.list, and lock refusal.",
+  "examples": [
+    {
+      "name": "bootstrap_hello_ok",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "pi"
+      },
+      "request": {
+        "control": 1,
+        "op": "hello",
+        "client": {
+          "name": "agent-wake-pi",
+          "version": "0.1.0"
+        },
+        "supported_protocol_versions": [1]
+      },
+      "response": {
+        "control": 1,
+        "ok": true,
+        "protocol_version": 1,
+        "min_supported_version": 1,
+        "max_supported_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "service_generation": 1,
+        "schema_version": 1,
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "dedupe_retained_since": "2026-11-15T18:00:00Z",
+        "store_health": "ready",
+        "daemon_phase": "ready",
+        "features": [
+          "inbox_paging",
+          "one_shot_timers",
+          "wake_leases",
+          "resume_grants"
+        ]
+      }
+    },
+    {
+      "name": "unsupported_protocol_version_fail_closed",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "future-client"
+      },
+      "request": {
+        "control": 1,
+        "op": "hello",
+        "client": {
+          "name": "future-client",
+          "version": "2.0.0"
+        },
+        "supported_protocol_versions": [2]
+      },
+      "response": {
+        "control": 1,
+        "ok": false,
+        "error": {
+          "code": "unsupported_protocol_version",
+          "retryable": false,
+          "message": "Client requires protocol version 2; service supports [1..1]. Store left untouched.",
+          "details": {
+            "min_supported_version": 1,
+            "max_supported_version": 1
+          }
+        }
+      },
+      "assertions": {
+        "store_modified": false,
+        "caller_exit_nonzero": true,
+        "daemon_terminated": false
+      }
+    },
+    {
+      "name": "unsupported_schema_version_fail_closed",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.snapshot",
+        "wake_profile": "default",
+        "consumer_id": "inbox:ops"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "unsupported_schema_version",
+          "retryable": false,
+          "message": "Profile store schema version 99 is newer than supported version 1. Refusing to migrate or reset.",
+          "details": {
+            "observed_schema_version": 99,
+            "supported_schema_version": 1
+          }
+        }
+      },
+      "assertions": {
+        "store_modified": false,
+        "daemon_spawned": false
+      }
+    },
+    {
+      "name": "corrupt_store_fail_closed",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.snapshot",
+        "wake_profile": "default",
+        "consumer_id": "inbox:ops"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "corrupt_store",
+          "retryable": false,
+          "message": "SQLite store integrity check failed. Refusing to reset, delete, or fabricate unread_count: 0.",
+          "details": {
+            "integrity_check": "database disk image is malformed"
+          }
+        }
+      },
+      "assertions": {
+        "store_reset_or_deleted": false,
+        "fabricated_zero_unread": false
+      }
+    },
+    {
+      "name": "snapshot_readable_offline_and_paused_not_updating",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.snapshot",
+        "wake_profile": "default",
+        "consumer_id": "inbox:ops",
+        "after_cursor": 40
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_health": "ready",
+        "daemon_phase": "paused",
+        "store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "dedupe_retained_since": "2026-11-15T18:00:00Z",
+        "cursor": 42,
+        "unread_count": 2,
+        "new_unread_count": 2,
+        "active_timers": 1
+      },
+      "assertions": {
+        "returns_real_counts_while_paused": true,
+        "daemon_spawned": false
+      }
+    },
+    {
+      "name": "snapshot_uninitialized_creates_no_files",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.snapshot",
+        "wake_profile": "fresh-profile",
+        "consumer_id": "inbox:ops"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_health": "uninitialized",
+        "daemon_phase": "offline",
+        "store_incarnation_id": null,
+        "dedupe_retained_since": null,
+        "cursor": 0,
+        "unread_count": 0,
+        "new_unread_count": 0,
+        "active_timers": 0
+      },
+      "assertions": {
+        "files_or_dirs_created": false,
+        "daemon_spawned": false
+      }
+    },
+    {
+      "name": "snapshot_updating_maintenance_only",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "pi"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.snapshot",
+        "wake_profile": "default",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "after_cursor": 41
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "store_health": "updating",
+        "daemon_phase": "updating",
+        "retry_after_ms": 500
+      },
+      "assertions": {
+        "fabricated_zero_unread": false
+      }
+    },
+    {
+      "name": "rpc_service_unavailable",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "pi"
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "timers.list",
+        "wake_profile": "default",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "service_unavailable",
+          "retryable": true,
+          "message": "RPC socket unavailable for profile 'default'; use direct CLI read-only snapshot or retry once daemon is ready."
+        }
+      }
+    },
+    {
+      "name": "store_identity_mismatch_blocks_ack_after_profile_swap",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.ack",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "consumer_id": "inbox:ops",
+        "delivery_ids": [42]
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "store_identity_mismatch",
+          "retryable": false,
+          "message": "Expected store incarnation 'store_01j9k8m0000000000000000000' does not match active store 'store_01j9replacement000000000'. Re-snapshot and rebaseline before mutating.",
+          "details": {
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "actual_store_incarnation_id": "store_01j9replacement000000000"
+          }
+        }
+      },
+      "assertions": {
+        "rows_mutated_in_replacement_store": 0
+      }
+    },
+    {
+      "name": "service_instance_mismatch_after_daemon_restart",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "pi"
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "timers.list",
+        "wake_profile": "default",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "service_instance_mismatch",
+          "retryable": true,
+          "message": "Request targeted daemon instance 'inst_01j9k8m2n3p4q5r6s7t8u9v0w1', but connected instance is 'inst_01j9restarted000000000000'. Re-run hello handshake.",
+          "details": {
+            "actual_service_instance_id": "inst_01j9restarted000000000000"
+          }
+        }
+      }
+    },
+    {
+      "name": "unsupported_feature_error",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "local_operator_cli"
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.follow",
+        "wake_profile": "default",
+        "consumer_id": "inbox:ops"
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "unsupported_feature",
+          "retryable": false,
+          "message": "Operation 'events.follow' requires optional push-hint support not enabled in direct CLI mode; use 'events.snapshot'."
+        }
+      }
+    },
+    {
+      "name": "invalid_payload_control_characters_and_size",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "external-webhook",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["inbox:ops"]
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "hook:bad\u0007key",
+        "consumer_id": "inbox:ops",
+        "policy": "inbox_only",
+        "event": {
+          "kind": "BAD KIND!",
+          "occurred_at": "2026-12-15 18:05:00",
+          "subject_ref": "",
+          "summary": "Invalid event",
+          "details": {}
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "invalid_payload",
+          "retryable": false,
+          "message": "Event validation failed: idempotency_key contains control characters, kind fails pattern, occurred_at lacks RFC 3339 offset, subject_ref is empty."
+        }
+      }
+    },
+    {
+      "name": "publisher_forbidden_from_requesting_resume",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "external-webhook",
+        "policy_ceiling": "wake_if_open",
+        "allowed_consumers": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "hook:evt-99",
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "policy": "resume_if_closed",
+        "event": {
+          "kind": "external_notice",
+          "occurred_at": "2026-12-15T18:05:00Z",
+          "subject_ref": "opaque:item-99",
+          "summary": "External update arrived",
+          "details": {}
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "resume_unauthorized",
+          "retryable": false,
+          "message": "External publishers may request at most wake_if_open; resume_if_closed requires an operator-authorized timer grant."
+        }
+      }
+    },
+    {
+      "name": "producer_exceeds_local_policy_ceiling",
+      "transport": "cli_direct",
+      "caller_context": {
+        "boundary": "registered_producer",
+        "producer_namespace": "shadow-exporter",
+        "policy_ceiling": "inbox_only",
+        "allowed_consumers": ["shadow:alerts"]
+      },
+      "request": {
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "shadow:evt-100",
+        "consumer_id": "shadow:alerts",
+        "policy": "wake_if_open",
+        "event": {
+          "kind": "shadow_event",
+          "occurred_at": "2026-12-15T18:06:00Z",
+          "subject_ref": "opaque:item-100",
+          "summary": "Shadow export attempt",
+          "details": {}
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "policy_ceiling_exceeded",
+          "retryable": false,
+          "message": "Registered producer 'shadow-exporter' has local policy ceiling 'inbox_only' and cannot request 'wake_if_open'."
+        }
+      }
+    },
+    {
+      "name": "session_locked_live_refuses_closed_resume",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "local_resume_launcher",
+        "harness": "agy"
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "resume.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "launcher_id": "lnch_agy_local",
+        "occurrence_id": "occ_01j9k8m5000000000000000099",
+        "resume_grant_id": "rg_01j9k8m5000000000000000099",
+        "session_ref": {
+          "harness": "agy",
+          "host_profile": "default",
+          "session_id": "4c9a0e21-8f2a-4d11-9c7e-001122334455"
+        },
+        "writer_exclusion": {
+          "exclusion_key": "agy:default:4c9a0e21-8f2a-4d11-9c7e-001122334455",
+          "mechanism": "flock_continuous",
+          "held_by_launcher": false
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "session_locked_live",
+          "retryable": true,
+          "message": "Continuous writer lock is currently held by a live session; refusing closed-session resume.",
+          "details": {
+            "diagnostic": "resume_unavailable",
+            "fallback_applied": "notify_and_inbox_only"
+          }
+        }
+      }
+    }
+  ]
+}

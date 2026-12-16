@@ -1,0 +1,415 @@
+{
+  "fixture_id": "trace-headless-and-capability-gaps",
+  "protocol_version": 1,
+  "transport_mode": "mixed",
+  "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+  "store_incarnation_id": "store_01j9k8m0000000000000000000",
+  "description": "Covers (A) direct CLI headless portable client running full 4-step pull (snapshot -> inbox -> show -> ack), a valid named-inbox timer (pinned_session_ref: null, inbox_only), and honest resume_unsupported; and (B) three real non-Pi Wave 1 capability gaps (Antigravity Desktop archived pre-flight #502, Codex CLI failed-turn queue deletion #503, and agy continuous presence.lock refusal #504).",
+  "scenarios": [
+    {
+      "name": "scenario_a_headless_cli_only_portable_client",
+      "client_profile": {
+        "harness": "portable-cli",
+        "surface_mode": "headless-cli",
+        "consumer_id": "inbox:ops",
+        "session_ref": null,
+        "capabilities": {
+          "pull": true,
+          "notify_passive": false,
+          "notify_next_turn": false,
+          "same_chat_wake": false,
+          "closed_session_resume": false
+        }
+      },
+      "steps": [
+        {
+          "step": 1,
+          "timestamp": "2026-12-15T21:11:00Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "bound_mcp",
+            "consumer_id": "inbox:ops"
+          },
+          "summary": "Direct read-only CLI snapshot succeeds offline without launching a daemon.",
+          "request": {
+            "protocol_version": 1,
+            "op": "events.snapshot",
+            "wake_profile": "default",
+            "consumer_id": "inbox:ops"
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_health": "ready",
+            "daemon_phase": "offline",
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "dedupe_retained_since": "2026-11-15T18:00:00Z",
+            "cursor": 501,
+            "unread_count": 1,
+            "new_unread_count": 1,
+            "active_timers": 0
+          },
+          "assertions": {
+            "daemon_spawned": false
+          }
+        },
+        {
+          "step": 2,
+          "timestamp": "2026-12-15T21:11:01Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "bound_mcp",
+            "consumer_id": "inbox:ops"
+          },
+          "summary": "Client pages inbox with ceiling up_to_cursor: 501 (never ACKs on list).",
+          "request": {
+            "protocol_version": 1,
+            "op": "events.inbox",
+            "wake_profile": "default",
+            "consumer_id": "inbox:ops",
+            "after_cursor": 0,
+            "up_to_cursor": 501,
+            "limit": 20
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "cursor": 501,
+            "deliveries": [
+              {
+                "delivery_id": 501,
+                "event_id": "evt_01j9kc0501",
+                "producer_namespace": "deploy-watcher",
+                "requested_policy": "inbox_only",
+                "effective_policy": "inbox_only",
+                "target_kind": "consumer",
+                "wake_status": "not_eligible",
+                "kind": "rollout_complete",
+                "occurred_at": "2026-12-15T21:10:00Z",
+                "subject_ref": "deploy:staging-v42",
+                "summary": "Staging rollout completed",
+                "acked_at": null
+              }
+            ],
+            "next_after_cursor": 501,
+            "has_more": false
+          }
+        },
+        {
+          "step": 3,
+          "timestamp": "2026-12-15T21:11:02Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "bound_mcp",
+            "consumer_id": "inbox:ops"
+          },
+          "summary": "Client inspects full untrusted payload via events.show (step 3 of 4-step pull; still unread).",
+          "request": {
+            "protocol_version": 1,
+            "op": "events.show",
+            "wake_profile": "default",
+            "consumer_id": "inbox:ops",
+            "delivery_id": 501
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "delivery": {
+              "delivery_id": 501,
+              "event_id": "evt_01j9kc0501",
+              "consumer_id": "inbox:ops",
+              "producer_namespace": "deploy-watcher",
+              "requested_policy": "inbox_only",
+              "effective_policy": "inbox_only",
+              "target_kind": "consumer",
+              "wake_status": "not_eligible",
+              "kind": "rollout_complete",
+              "occurred_at": "2026-12-15T21:10:00Z",
+              "subject_ref": "deploy:staging-v42",
+              "summary": "Staging rollout completed",
+              "details": {
+                "revision": "v42",
+                "external_ref": "opaque:rollout-42"
+              },
+              "acked_at": null
+            }
+          }
+        },
+        {
+          "step": 4,
+          "timestamp": "2026-12-15T21:11:03Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "bound_mcp",
+            "consumer_id": "inbox:ops"
+          },
+          "summary": "Client explicitly ACKs #501 with expected_store_incarnation_id (step 4 of 4-step pull).",
+          "request": {
+            "protocol_version": 1,
+            "op": "events.ack",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "consumer_id": "inbox:ops",
+            "delivery_ids": [501]
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "acknowledged": [501],
+            "already_acked": [],
+            "not_found": []
+          }
+        },
+        {
+          "step": 5,
+          "timestamp": "2026-12-15T21:12:00Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "local_operator_cli"
+          },
+          "summary": "Named-inbox timer succeeds cleanly with pinned_session_ref: null and policy: inbox_only (for AW-09 / AW-13).",
+          "request": {
+            "protocol_version": 1,
+            "op": "timers.schedule",
+            "wake_profile": "default",
+            "request_id": "sched:ops-inbox-check-01",
+            "consumer_id": "inbox:ops",
+            "pinned_session_ref": null,
+            "schedule_spec": {
+              "kind": "relative",
+              "delay_seconds": 3600
+            },
+            "grace_seconds": 900,
+            "policy": "inbox_only",
+            "payload": {
+              "kind": "reminder",
+              "subject_ref": "ops:check",
+              "summary": "Review staging metrics in 1 hour"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "timer_id": "tmr_01j9kc0501",
+            "occurrence_id": "occ_01j9kc0501",
+            "consumer_id": "inbox:ops",
+            "pinned_session_ref": null,
+            "requested_policy": "inbox_only",
+            "resume_grant_id": null,
+            "fire_at": "2026-12-15T22:12:00Z",
+            "grace_until": "2026-12-15T22:27:00Z",
+            "expires_at": null,
+            "state": "scheduled",
+            "duplicate": false
+          }
+        },
+        {
+          "step": 6,
+          "timestamp": "2026-12-15T21:12:05Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "local_operator_cli"
+          },
+          "summary": "Attempting to schedule a resume_if_closed timer without a resumable session_ref fails honestly with resume_unsupported.",
+          "request": {
+            "protocol_version": 1,
+            "op": "timers.schedule",
+            "wake_profile": "default",
+            "request_id": "sched:ops-resume-invalid-02",
+            "consumer_id": "inbox:ops",
+            "pinned_session_ref": null,
+            "schedule_spec": {
+              "kind": "relative",
+              "delay_seconds": 3600
+            },
+            "policy": "resume_if_closed",
+            "payload": {
+              "kind": "reminder",
+              "subject_ref": "ops:check",
+              "summary": "Check metrics"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": false,
+            "error": {
+              "code": "resume_unsupported",
+              "retryable": false,
+              "message": "Consumer 'inbox:ops' has no resumable saved-session address. Use policy 'inbox_only' or schedule from a host that supports closed-session resume."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "scenario_b_non_pi_gap_antigravity_desktop_archived_guard",
+      "description": "Antigravity Desktop agentapi send-message exits 0 and wakes archived conversations silently. Adapter pre-flights GetConversation before mark_dispatching and rejects archived target #502 cleanly.",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "bound_adapter",
+        "harness": "antigravity-desktop"
+      },
+      "adapter_preflight": {
+        "harness": "antigravity-desktop",
+        "rpc": "product.v1.ConversationService/GetConversation",
+        "observed_annotations_archived": true,
+        "agentapi_send_message_invoked": false
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "wake.report",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "attempt_id": "attm_01j9kc0502",
+        "attachment_id": "att_ag_desktop_1",
+        "binding_revision": 1,
+        "owner_epoch": 1,
+        "outcome": "failed",
+        "error_code": "session_archived",
+        "reason": "Target conversation is archived (annotations.archived == true); refused to call agentapi send-message."
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": true,
+        "attempt_id": "attm_01j9kc0502",
+        "state": "failed"
+      },
+      "assertions": {
+        "delivery_502_wake_status": "failed_terminal",
+        "delivery_502_unread": true,
+        "claim_released": true
+      }
+    },
+    {
+      "name": "scenario_c_non_pi_gap_codex_queue_deleted_before_failed_turn",
+      "description": "Codex CLI deletes its SQLite queue row before model completion, losing the queued item on HTTP 400. Because Agent Wake keeps read/ACK separate from enqueue and turn settlement, delivery #503 stays durably unread with suppressed_unconfirmed wake disposition and released claim.",
+      "initial_state": {
+        "delivery_id": 503,
+        "attempt_id": "attm_01j9kc0503",
+        "attempt_state": "dispatching",
+        "acked_at": null
+      },
+      "steps": [
+        {
+          "step": 1,
+          "timestamp": "2026-12-15T21:15:00Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "bound_adapter",
+            "harness": "codex-cli"
+          },
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "wake.report",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attempt_id": "attm_01j9kc0503",
+            "attachment_id": "att_codex_1",
+            "binding_revision": 1,
+            "owner_epoch": 2,
+            "outcome": "admitted",
+            "observed_evidence": "host_enqueue_accepted"
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "attempt_id": "attm_01j9kc0503",
+            "state": "admitted"
+          },
+          "assertions": {
+            "delivery_503_acked": false
+          }
+        },
+        {
+          "step": 2,
+          "timestamp": "2026-12-15T21:15:02Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "bound_adapter",
+            "harness": "codex-cli"
+          },
+          "summary": "Codex app-server emits turn/completed with status: failed (provider HTTP 400) before confirmation and 0 remaining items in Codex SQLite queue.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "wake.turn_settled",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attempt_id": "attm_01j9kc0503",
+            "attachment_id": "att_codex_1",
+            "binding_revision": 1,
+            "owner_epoch": 2,
+            "turn_outcome": "failed",
+            "reason": "provider_http_400_codex_queue_emptied"
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "attempt_id": "attm_01j9kc0503",
+            "state": "unconfirmed",
+            "turn_outcome": "failed",
+            "unread_count": 1
+          },
+          "assertions": {
+            "delivery_503_acked": false,
+            "delivery_503_wake_status": "suppressed_unconfirmed",
+            "claim_released": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "scenario_d_non_pi_gap_agy_presence_lock_blocks_headless_resume",
+      "description": "Antigravity CLI headless `agy -p --conversation <uuid>` ignores presence/<uuid>.lock and gets silently clobbered by an open TUI. Launcher attempts continuous flock acquisition first, observes EWOULDBLOCK, and refuses launch for delivery #504.",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "local_resume_launcher",
+        "harness": "agy"
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "resume.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "launcher_id": "lnch_agy_local",
+        "occurrence_id": "occ_01j9kc0504",
+        "resume_grant_id": "rg_01j9kc0504",
+        "session_ref": {
+          "harness": "agy",
+          "host_profile": "default",
+          "session_id": "4c9a0e21-8f2a-4d11-9c7e-001122334455"
+        },
+        "writer_exclusion": {
+          "exclusion_key": "agy:default:4c9a0e21-8f2a-4d11-9c7e-001122334455",
+          "mechanism": "flock_continuous",
+          "held_by_launcher": false
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "session_locked_live",
+          "retryable": true,
+          "message": "Host presence lock is currently held by a live interactive agy session; refusing headless -p resume to prevent silent turn clobber.",
+          "details": {
+            "delivery_id": 504,
+            "diagnostic": "resume_unavailable",
+            "fallback_applied": "defer_to_open_session_or_next_turn_context"
+          }
+        }
+      },
+      "assertions": {
+        "delivery_504_unread": true,
+        "headless_process_spawned": false
+      }
+    }
+  ]
+}

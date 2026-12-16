@@ -1,0 +1,389 @@
+{
+  "fixture_id": "story-1-deployment-timer-closed-resume",
+  "protocol_version": 1,
+  "transport_mode": "rpc_socket",
+  "story": "Recheck this deployment in four hours, even if I close this conversation (closed-session resume branches: authorized safe launch with held lock & handoff, unsupported host fallback, post-sleep grace downgrade, and expiry).",
+  "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+  "store_incarnation_id": "store_01j9k8m0000000000000000000",
+  "branches": [
+    {
+      "name": "branch_a_authorized_safe_resume_pi",
+      "description": "Seed schedule -> clean detach -> atomic fire (#102) -> continuous lock acquisition + atomic grant consumption + pre-spawn time/grace recheck -> single-use handoff_token child attach -> payload_marker_observed confirm -> events.show -> explicit events.ack.",
+      "steps": [
+        {
+          "step": 1,
+          "timestamp": "2026-12-15T18:00:00Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "local_operator_cli"
+          },
+          "summary": "Operator schedules pinned +4h timer with 900s grace and +8h expiry.",
+          "request": {
+            "protocol_version": 1,
+            "op": "timers.schedule",
+            "wake_profile": "default",
+            "request_id": "sched:deploy-recheck-closed-02",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "pinned_session_ref": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+            },
+            "schedule_spec": {
+              "kind": "relative",
+              "delay_seconds": 14400
+            },
+            "grace_seconds": 900,
+            "expires_at": "2026-12-16T02:00:00Z",
+            "policy": "resume_if_closed",
+            "payload": {
+              "kind": "reminder",
+              "subject_ref": "deploy:prod-us-east-2026-12-15",
+              "summary": "Recheck deployment health after 4 hours"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "timer_id": "tmr_01j9k8m5000000000000000002",
+            "occurrence_id": "occ_01j9k8m5000000000000000002",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "pinned_session_ref": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+            },
+            "requested_policy": "resume_if_closed",
+            "resume_grant_id": "rg_01j9k8m5000000000000000002",
+            "fire_at": "2026-12-15T22:00:00Z",
+            "grace_until": "2026-12-15T22:15:00Z",
+            "expires_at": "2026-12-16T02:00:00Z",
+            "state": "scheduled",
+            "duplicate": false
+          }
+        },
+        {
+          "step": 2,
+          "timestamp": "2026-12-15T18:10:00Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "bound_adapter",
+            "harness": "pi"
+          },
+          "summary": "Chat exits cleanly, releasing both session_lease and continuous OS writer lock.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "session.detach",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attachment_id": "att_pi_01",
+            "binding_revision": 1,
+            "owner_epoch": 3,
+            "reason": "process_exit"
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "session_lease_released": true
+          }
+        },
+        {
+          "step": 3,
+          "timestamp": "2026-12-15T22:00:00Z",
+          "actor": "scheduler",
+          "summary": "Scheduler atomically fires occurrence and commits delivery #102.",
+          "internal_transition": {
+            "timer_id": "tmr_01j9k8m5000000000000000002",
+            "occurrence_id": "occ_01j9k8m5000000000000000002",
+            "previous_state": "scheduled",
+            "next_state": "fired",
+            "delivery_id": 102
+          }
+        },
+        {
+          "step": 4,
+          "timestamp": "2026-12-15T22:00:00.020Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "local_resume_launcher",
+            "harness": "pi"
+          },
+          "summary": "Launcher acquires continuous flock on canonical Pi history exclusion key, verifies now <= grace_until and exact .jsonl existence, and atomically consumes resume_grant_id via resume.claim.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "resume.claim",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "launcher_id": "lnch_pi_local",
+            "occurrence_id": "occ_01j9k8m5000000000000000002",
+            "resume_grant_id": "rg_01j9k8m5000000000000000002",
+            "session_ref": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+            },
+            "writer_exclusion": {
+              "exclusion_key": "pi:default:01a27bd3-92a2-720a-bb50-27f803815db5",
+              "mechanism": "flock_continuous",
+              "held_by_launcher": true,
+              "handoff_mode": "inherited_lock_fd"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "attempt_id": "attm_01j9k8z102",
+            "owner_epoch": 4,
+            "grant_state": "consumed",
+            "handoff_token": "ho_01j9k8z102_single_use",
+            "state": "claimed",
+            "delivery_ids": [102],
+            "wake_nonce": "nonce_3a99b10e",
+            "resolved_target": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5",
+              "source": "local_trusted_registration"
+            }
+          }
+        },
+        {
+          "step": 5,
+          "timestamp": "2026-12-15T22:00:00.050Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "local_resume_launcher",
+            "harness": "pi"
+          },
+          "summary": "Launcher commits durable dispatching intent, rechecks now <= grace_until and exact .jsonl existence immediately before spawn, then execs pi --session <abs-path> inheriting the held lock fd and single-use handoff_token.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "wake.mark_dispatching",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attempt_id": "attm_01j9k8z102",
+            "attachment_id": "lnch_pi_local",
+            "binding_revision": 1,
+            "owner_epoch": 4
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "attempt_id": "attm_01j9k8z102",
+            "state": "dispatching"
+          },
+          "assertions": {
+            "pre_spawn_time_within_grace": true,
+            "lock_held_continuously_across_spawn": true
+          }
+        },
+        {
+          "step": 6,
+          "timestamp": "2026-12-15T22:00:01.200Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "bound_adapter",
+            "harness": "pi"
+          },
+          "summary": "Spawned child attaches via attach_mode: resume_handoff with single-use handoff_token; ordinary backlog is baselined to 102 (no backlog replay) while occurrence #102 is authorized.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "session.attach",
+            "wake_profile": "default",
+            "attach_mode": "resume_handoff",
+            "handoff_token": "ho_01j9k8z102_single_use",
+            "session_ref": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+            },
+            "consumer_ids": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"],
+            "surface_mode": "headless-cli",
+            "surface_visibility": "headless_owned",
+            "capabilities": {
+              "pull": true,
+              "notify_passive": false,
+              "notify_next_turn": true,
+              "same_chat_wake": true,
+              "closed_session_resume": true,
+              "draft_detection": false,
+              "confirmation_threshold": "payload_marker_observed"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attachment_id": "att_pi_child_02",
+            "binding_revision": 1,
+            "owner_epoch": 4,
+            "continuity_token": "ct_pi_child_02",
+            "session_lease": "owner",
+            "handoff_attempt_id": "attm_01j9k8z102",
+            "baselines": {
+              "pi:01a27bd3-92a2-720a-bb50-27f803815db5": {
+                "wake_baseline_id": 102,
+                "unread_count": 1,
+                "new_unread_count": 0
+              }
+            }
+          }
+        },
+        {
+          "step": 7,
+          "timestamp": "2026-12-15T22:00:02.400Z",
+          "transport": "rpc_socket",
+          "caller_context": {
+            "boundary": "bound_adapter",
+            "harness": "pi"
+          },
+          "summary": "Resumed Pi session header matches exact target UUID and provider request started with wake_nonce.",
+          "request": {
+            "protocol_version": 1,
+            "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+            "op": "wake.confirm",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "attempt_id": "attm_01j9k8z102",
+            "attachment_id": "att_pi_child_02",
+            "binding_revision": 1,
+            "owner_epoch": 4,
+            "observed_evidence": "payload_marker_observed",
+            "correlation": {
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5",
+              "wake_nonce": "nonce_3a99b10e"
+            }
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "attempt_id": "attm_01j9k8z102",
+            "state": "confirmed",
+            "confirmed_delivery_ids": [102],
+            "unread_count": 1
+          }
+        },
+        {
+          "step": 8,
+          "timestamp": "2026-12-15T22:00:05Z",
+          "transport": "cli_direct",
+          "caller_context": {
+            "boundary": "bound_mcp",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "session_ref": {
+              "harness": "pi",
+              "host_profile": "default",
+              "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+            }
+          },
+          "summary": "Resumed agent explicitly inspects delivery #102 (never ACKs on read) and then calls explicit events.ack.",
+          "request": {
+            "protocol_version": 1,
+            "op": "events.ack",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+            "delivery_ids": [102]
+          },
+          "response": {
+            "protocol_version": 1,
+            "ok": true,
+            "store_incarnation_id": "store_01j9k8m0000000000000000000",
+            "acknowledged": [102],
+            "already_acked": [],
+            "not_found": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "branch_b_unsupported_resume_degrades_safely",
+      "description": "Target host (Claude Desktop Code tab) has no verified exact closed-session resume + wake. Service leaves delivery #103 unread, records diagnostic, and never starts a new conversation.",
+      "transport": "rpc_socket",
+      "caller_context": {
+        "boundary": "local_resume_launcher",
+        "harness": "claude-desktop-code"
+      },
+      "request": {
+        "protocol_version": 1,
+        "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
+        "op": "resume.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": "store_01j9k8m0000000000000000000",
+        "launcher_id": "lnch_claude_desktop_code",
+        "occurrence_id": "occ_01j9k8m5000000000000000003",
+        "resume_grant_id": "rg_01j9k8m5000000000000000003",
+        "session_ref": {
+          "harness": "claude-desktop-code",
+          "host_profile": "default",
+          "session_id": "7b2e0c4d-3e19-4c55-9a21-6c8f5e0a1111"
+        }
+      },
+      "response": {
+        "protocol_version": 1,
+        "ok": false,
+        "error": {
+          "code": "resume_unsupported",
+          "retryable": false,
+          "message": "Harness 'claude-desktop-code' does not support safe exact closed-session resume + wake. Delivery #103 remains unread in inbox; no new conversation was started.",
+          "details": {
+            "delivery_id": 103,
+            "diagnostic": "resume_unavailable",
+            "fallback_applied": "notify_and_inbox_only"
+          }
+        }
+      },
+      "assertions": {
+        "new_conversation_started": false,
+        "delivery_103_unread": true
+      }
+    },
+    {
+      "name": "branch_c_downtime_3h_past_grace_before_expiry",
+      "description": "Machine slept 3 hours past fire_at (beyond 900s grace_until, before +4h expires_at). Scheduler emits durable delivery #104 once, revokes resume_grant_id, and downgrades resume_if_closed to notify + inbox_only.",
+      "observed_clock": "2026-12-16T01:00:00Z",
+      "timer_record": {
+        "timer_id": "tmr_01j9k8m5000000000000000004",
+        "occurrence_id": "occ_01j9k8m5000000000000000004",
+        "fire_at": "2026-12-15T22:00:00Z",
+        "grace_until": "2026-12-15T22:15:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_policy": "resume_if_closed",
+        "resume_grant_id": "rg_01j9k8m5000000000000000004"
+      },
+      "assertions": {
+        "timer_state": "fired",
+        "delivery_id": 104,
+        "effective_policy": "notify",
+        "downgrade_reason": "late_beyond_grace",
+        "grant_revoked": true,
+        "launched_closed_session": false
+      }
+    },
+    {
+      "name": "branch_d_downtime_6h_past_expiry_horizon",
+      "description": "Machine slept 6 hours past fire_at (beyond +4h expires_at). Scheduler atomically transitions timer scheduled -> expired, revokes grant, and emits zero deliveries.",
+      "observed_clock": "2026-12-16T04:00:00Z",
+      "timer_record": {
+        "timer_id": "tmr_01j9k8m5000000000000000005",
+        "occurrence_id": "occ_01j9k8m5000000000000000005",
+        "fire_at": "2026-12-15T22:00:00Z",
+        "grace_until": "2026-12-15T22:15:00Z",
+        "expires_at": "2026-12-16T02:00:00Z",
+        "requested_policy": "resume_if_closed",
+        "resume_grant_id": "rg_01j9k8m5000000000000000005"
+      },
+      "assertions": {
+        "timer_state": "expired",
+        "deliveries_emitted": 0,
+        "grant_revoked": true,
+        "launched_closed_session": false
+      }
+    }
+  ]
+}
