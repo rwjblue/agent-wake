@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "wake-probe",
+  "displayName": "Agent Wake Desktop Probe",
+  "version": "0.1.0",
+  "description": "Disposable local-only sidecar probe for verifying Antigravity Desktop App conversation wake behavior.",
+  "disabled": true
+}

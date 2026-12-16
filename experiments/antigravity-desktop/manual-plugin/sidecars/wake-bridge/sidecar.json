@@ -1,0 +1,6 @@
+{
+  "description": "Local file-queue probe sidecar that exercises ConversationService/GetConversation and agentapi send-message against an operator-specified conversation UUID.",
+  "command": "python3",
+  "args": ["bridge.py"],
+  "restart_policy": "on_failure"
+}
