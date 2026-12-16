@@ -1,0 +1,20 @@
+{
+  "name": "aw17-disposable-probe",
+  "interface": {
+    "displayName": "AW-17 Disposable Probe"
+  },
+  "plugins": [
+    {
+      "name": "agent-wake-chatgpt-probe",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agent-wake-chatgpt-probe"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "agent-wake-probe": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/probe-server.mjs", "--transport", "stdio"],
+      "cwd": "${PLUGIN_ROOT}"
+    }
+  }
+}
