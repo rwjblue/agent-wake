@@ -1,0 +1,18 @@
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt" }
+
+[tasks.check]
+description = "Run formatting, lint, and test checks (same command as CI)"
+run = "./scripts/check.sh"
+
+[tasks.fmt]
+description = "Check Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Run clippy lints across all targets"
+run = "cargo clippy --locked --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run full Rust test suite"
+run = "cargo test --locked"

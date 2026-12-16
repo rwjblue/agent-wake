@@ -1,0 +1,867 @@
+use agent_wake::config::CallerContext;
+use agent_wake::jcs::canonical_publish_digest;
+use agent_wake::model::{EventInput, Policy, SessionRef, TargetScope};
+use agent_wake::notice::render_static_notice;
+use agent_wake::paths::ProfilePaths;
+use agent_wake::store;
+use agent_wake::wire;
+use chrono::{DateTime, Utc};
+use rusqlite::Connection;
+use serde_json::{Map, Value};
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use tempfile::TempDir;
+
+fn fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("protocol")
+}
+
+fn load_fixture(name: &str) -> Value {
+    let path = fixtures_dir().join(name);
+    let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {:?}: {}", path, e));
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {:?}: {}", path, e))
+}
+
+fn ts(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+}
+
+fn caller_from_fixture_context(ctx: &Value) -> CallerContext {
+    let boundary = ctx["boundary"].as_str().unwrap();
+    match boundary {
+        "local_operator_cli" => CallerContext::local_operator(Some("operator")).unwrap(),
+        "registered_producer" => {
+            let ns = ctx["producer_namespace"].as_str().unwrap().to_string();
+            let ceiling = Policy::from_str(ctx["policy_ceiling"].as_str().unwrap()).unwrap();
+            let allowed = ctx["allowed_consumers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            CallerContext::RegisteredProducer {
+                name: ns.clone(),
+                producer_namespace: ns,
+                policy_ceiling: ceiling,
+                allowed_consumers: allowed,
+                allow_read: false,
+            }
+        }
+        "bound_mcp" | "bound_adapter" => {
+            let consumer = ctx["consumer_id"].as_str().unwrap();
+            let session_ref = ctx.get("session_ref").and_then(|sr| {
+                if sr.is_null() {
+                    None
+                } else {
+                    Some(SessionRef {
+                        harness: sr["harness"].as_str().unwrap().into(),
+                        host_profile: sr["host_profile"].as_str().unwrap().into(),
+                        session_id: sr["session_id"].as_str().unwrap().into(),
+                    })
+                }
+            });
+            CallerContext::bound_direct(consumer, session_ref, None, Policy::WakeIfOpen).unwrap()
+        }
+        other => panic!("unsupported caller boundary in fixture: {}", other),
+    }
+}
+
+fn event_input_from_req(req: &Value) -> EventInput {
+    let ev = &req["event"];
+    let details: Map<String, Value> = ev
+        .get("details")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    EventInput {
+        kind: ev["kind"].as_str().unwrap().into(),
+        occurred_at: ev["occurred_at"].as_str().unwrap().into(),
+        subject_ref: ev["subject_ref"].as_str().unwrap().into(),
+        summary: ev["summary"].as_str().unwrap().into(),
+        details,
+    }
+}
+
+#[test]
+fn all_eight_protocol_fixtures_parse_and_validate_version_and_static_notices() {
+    let files = [
+        "handshake-and-errors.json",
+        "story-1-deployment-timer-open.json",
+        "story-1-deployment-timer-closed-resume.json",
+        "story-2-ci-watch-open-and-backlog.json",
+        "trace-competing-clients.json",
+        "trace-crash-after-submission.json",
+        "trace-duplicate-publish.json",
+        "trace-headless-and-capability-gaps.json",
+    ];
+
+    for file in files {
+        let doc = load_fixture(file);
+        assert_eq!(doc["protocol_version"], 1, "fixture {}", file);
+    }
+
+    // Non-circular static notice verification: derive inputs from fixture step/request/actor fields,
+    // never by parsing the expected notice_text back into render_static_notice.
+    let s1 = load_fixture("story-1-deployment-timer-open.json");
+    let s1_step3 = &s1["steps"][2];
+    assert_eq!(
+        render_static_notice(
+            s1_step3["response"]["attempt_id"].as_str().unwrap(),
+            s1["actors"]["consumer_id"].as_str().unwrap(),
+            1,
+            &[101],
+        )
+        .unwrap(),
+        s1_step3["response"]["notice_text"].as_str().unwrap()
+    );
+
+    let s2 = load_fixture("story-2-ci-watch-open-and-backlog.json");
+    let s2_consumer = s2["actors"]["consumer_id"].as_str().unwrap();
+    let s2_step2 = &s2["steps"][1];
+    assert_eq!(
+        render_static_notice(
+            s2_step2["response"]["attempt_id"].as_str().unwrap(),
+            s2_consumer,
+            1,
+            &[201],
+        )
+        .unwrap(),
+        s2_step2["response"]["notice_text"].as_str().unwrap()
+    );
+    let s2_step11 = &s2["steps"][10];
+    let s2_notice_203 = s2_step11["response"]["notice_text"].as_str().unwrap();
+    assert_eq!(
+        render_static_notice(
+            s2_step11["response"]["attempt_id"].as_str().unwrap(),
+            s2_consumer,
+            2,
+            &[203],
+        )
+        .unwrap(),
+        s2_notice_203
+    );
+    // Untrusted event text from step 8 (#202) and step 10 (#203) MUST NEVER leak into static notices.
+    assert!(!s2_notice_203.contains("deploy to prod"));
+    assert!(!s2_notice_203.contains("--force"));
+
+    let competing = load_fixture("trace-competing-clients.json");
+    let scen_a_claim = &competing["scenarios"][0]["steps"][2]["contenders"][0];
+    assert_eq!(
+        render_static_notice(
+            scen_a_claim["response"]["attempt_id"].as_str().unwrap(),
+            scen_a_claim["request"]["consumer_id"].as_str().unwrap(),
+            1,
+            &[401],
+        )
+        .unwrap(),
+        scen_a_claim["response"]["notice_text"].as_str().unwrap()
+    );
+    let scen_b_steps = competing["scenarios"][1]["steps"].as_array().unwrap();
+    assert_eq!(
+        render_static_notice(
+            scen_b_steps[0]["response"]["attempt_id"].as_str().unwrap(),
+            scen_b_steps[0]["request"]["consumer_id"].as_str().unwrap(),
+            2,
+            &[404],
+        )
+        .unwrap(),
+        scen_b_steps[0]["response"]["notice_text"].as_str().unwrap()
+    );
+    assert_eq!(
+        render_static_notice(
+            scen_b_steps[3]["response"]["attempt_id"].as_str().unwrap(),
+            scen_b_steps[3]["request"]["consumer_id"].as_str().unwrap(),
+            3,
+            &[402, 403],
+        )
+        .unwrap(),
+        scen_b_steps[3]["response"]["notice_text"].as_str().unwrap()
+    );
+
+    let crash = load_fixture("trace-crash-after-submission.json");
+    let crash_c_step2 = &crash["scenarios"][2]["steps"][1];
+    assert_eq!(
+        render_static_notice(
+            crash_c_step2["response"]["attempt_id"].as_str().unwrap(),
+            crash_c_step2["request"]["consumer_id"].as_str().unwrap(),
+            2,
+            &[302],
+        )
+        .unwrap(),
+        crash_c_step2["response"]["notice_text"].as_str().unwrap()
+    );
+}
+
+#[test]
+fn replay_trace_duplicate_publish_all_steps_and_rfc8785_vectors() {
+    let doc = load_fixture("trace-duplicate-publish.json");
+    let vec_obj = &doc["canonicalization_vector"];
+    let steps = doc["steps"].as_array().unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    // Initialize store at 2026-12-15T18:00:00Z so dedupe_retained_since == 2026-11-15T18:00:00Z!
+    let init = store::init_store(&paths, ts("2026-12-15T18:00:00Z")).unwrap();
+    assert_eq!(init.dedupe_retained_since, "2026-11-15T18:00:00Z");
+
+    // Step 1: initial publish (lost reply simulated by caller discarding receipt)
+    let s1 = &steps[0];
+    let s1_req = &s1["request"];
+    let s1_caller = caller_from_fixture_context(&s1["caller_context"]);
+    let (jcs_base, sha_base) = canonical_publish_digest(
+        &event_input_from_req(s1_req),
+        Policy::from_str(s1_req["policy"].as_str().unwrap()).unwrap(),
+        &TargetScope::Consumer,
+    )
+    .unwrap();
+    assert_eq!(
+        jcs_base,
+        vec_obj["canonical_jcs_bytes_base"].as_str().unwrap()
+    );
+    assert_eq!(sha_base, vec_obj["canonical_sha256_base"].as_str().unwrap());
+
+    let (resp1, ok1) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(s1_req).unwrap().as_slice(),
+        &paths,
+        &s1_caller,
+        ts(s1["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok1);
+    assert_eq!(resp1["duplicate"], false);
+    assert_eq!(
+        resp1["canonical_sha256"],
+        s1["assertions"]["committed_canonical_sha256"]
+    );
+    let committed_id_1 = resp1["delivery_id"].as_u64().unwrap();
+    let committed_evt_1 = resp1["event_id"].as_str().unwrap().to_string();
+
+    // Step 2: retry with reordered JSON keys -> exact original receipt, duplicate: true
+    let s2 = &steps[1];
+    let s2_caller = caller_from_fixture_context(&s2["caller_context"]);
+    let (resp2, ok2) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s2["request"]).unwrap().as_slice(),
+        &paths,
+        &s2_caller,
+        ts(s2["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok2);
+    assert_eq!(resp2["delivery_id"], committed_id_1);
+    assert_eq!(resp2["event_id"], committed_evt_1);
+    assert_eq!(resp2["duplicate"], true);
+    assert_eq!(
+        resp2["canonical_sha256"],
+        s2["response"]["canonical_sha256"]
+    );
+    assert_eq!(resp2["requested_policy"], "wake_if_open");
+    assert_eq!(resp2["effective_policy"], "wake_if_open");
+
+    // Step 3: policy-only conflict -> idempotency_conflict with exact incoming_canonical_sha256
+    let s3 = &steps[2];
+    let s3_caller = caller_from_fixture_context(&s3["caller_context"]);
+    let (resp3, ok3) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s3["request"]).unwrap().as_slice(),
+        &paths,
+        &s3_caller,
+        ts(s3["timestamp"].as_str().unwrap()),
+    );
+    assert!(!ok3);
+    assert_eq!(resp3["error"]["code"], "idempotency_conflict");
+    assert_eq!(resp3["error"]["retryable"], false);
+    assert_eq!(
+        resp3["error"]["details"]["existing_delivery_id"],
+        committed_id_1
+    );
+    assert_eq!(
+        resp3["error"]["details"]["existing_canonical_sha256"],
+        vec_obj["canonical_sha256_base"]
+    );
+    assert_eq!(
+        resp3["error"]["details"]["incoming_canonical_sha256"],
+        vec_obj["canonical_sha256_policy_only_inbox"]
+    );
+
+    // Step 4: payload-change conflict -> idempotency_conflict with exact incoming_canonical_sha256
+    let s4 = &steps[3];
+    let s4_caller = caller_from_fixture_context(&s4["caller_context"]);
+    let (resp4, ok4) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s4["request"]).unwrap().as_slice(),
+        &paths,
+        &s4_caller,
+        ts(s4["timestamp"].as_str().unwrap()),
+    );
+    assert!(!ok4);
+    assert_eq!(resp4["error"]["code"], "idempotency_conflict");
+    assert_eq!(
+        resp4["error"]["details"]["incoming_canonical_sha256"],
+        vec_obj["canonical_sha256_payload_changed"]
+    );
+
+    // Step 5: second recipient -> independent delivery_id & event_id, duplicate: false
+    let s5 = &steps[4];
+    let s5_caller = caller_from_fixture_context(&s5["caller_context"]);
+    let (resp5, ok5) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s5["request"]).unwrap().as_slice(),
+        &paths,
+        &s5_caller,
+        ts(s5["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok5);
+    assert_eq!(resp5["duplicate"], false);
+    assert_ne!(resp5["delivery_id"], committed_id_1);
+    assert_ne!(resp5["event_id"], committed_evt_1);
+    assert_eq!(
+        resp5["canonical_sha256"],
+        s5["response"]["canonical_sha256"]
+    );
+
+    // Step 6: post-ACK duplicate retry preserves original acked_at
+    let s6 = &steps[5];
+    let op = CallerContext::local_operator(None).unwrap();
+    let ack_ts = s6["initial_state"]["delivery_201_acked_at"]
+        .as_str()
+        .unwrap();
+    store::ack(
+        &paths,
+        &op,
+        &init.store_incarnation_id,
+        s6["request"]["consumer_id"].as_str().unwrap(),
+        &[committed_id_1],
+        ts(ack_ts),
+    )
+    .unwrap();
+    let s6_caller = caller_from_fixture_context(&s6["caller_context"]);
+    let (resp6, ok6) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s6["request"]).unwrap().as_slice(),
+        &paths,
+        &s6_caller,
+        ts(s6["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok6);
+    assert_eq!(resp6["duplicate"], true);
+    assert_eq!(resp6["delivery_id"], committed_id_1);
+    let shown = store::show(
+        &paths,
+        &op,
+        s6["request"]["consumer_id"].as_str().unwrap(),
+        committed_id_1,
+    )
+    .unwrap();
+    assert_eq!(shown.delivery.unwrap().acked_at.as_deref(), Some(ack_ts));
+
+    // Step 7: expired dedupe-floor quarantine
+    let s7 = &steps[6];
+    let s7_caller = caller_from_fixture_context(&s7["caller_context"]);
+    let (resp7, ok7) = wire::dispatch_cli_direct_bytes(
+        serde_json::to_vec(&s7["request"]).unwrap().as_slice(),
+        &paths,
+        &s7_caller,
+        ts(s7["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok7);
+    assert_eq!(resp7["requested_policy"], "wake_if_open");
+    assert_eq!(resp7["effective_policy"], "inbox_only");
+    assert_eq!(resp7["quarantine_reason"], "expired_dedupe_quarantined");
+    assert_eq!(
+        resp7["canonical_sha256"],
+        s7["response"]["canonical_sha256"]
+    );
+    assert_eq!(resp7["duplicate"], false);
+    let q_id = resp7["delivery_id"].as_u64().unwrap();
+    let shown_q = store::show(
+        &paths,
+        &op,
+        s7["request"]["consumer_id"].as_str().unwrap(),
+        q_id,
+    )
+    .unwrap();
+    assert_eq!(
+        shown_q.delivery.unwrap().wake_status.as_str(),
+        "not_eligible"
+    );
+
+    // Step 8: simultaneous concurrent first-insert race (contenders A & B)
+    let s8 = &steps[7];
+    let contenders = s8["concurrent_contenders"].as_array().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for c in contenders {
+        let b = Arc::clone(&barrier);
+        let p = paths.clone();
+        let req_bytes = serde_json::to_vec(&c["request"]).unwrap();
+        let caller = caller_from_fixture_context(&c["caller_context"]);
+        let t = ts(s8["timestamp"].as_str().unwrap());
+        let expected_sha = c["response"]["canonical_sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let (resp, ok) = wire::dispatch_cli_direct_bytes(&req_bytes, &p, &caller, t);
+            assert!(ok);
+            assert_eq!(resp["canonical_sha256"], expected_sha);
+            resp
+        }));
+    }
+    let r_a = handles.remove(0).join().unwrap();
+    let r_b = handles.remove(0).join().unwrap();
+    assert_eq!(r_a["delivery_id"], r_b["delivery_id"]);
+    assert_eq!(r_a["event_id"], r_b["event_id"]);
+    assert_ne!(r_a["duplicate"], r_b["duplicate"]);
+}
+
+#[test]
+fn replay_story_2_cli_direct_publish_show_ack_and_hashes() {
+    let doc = load_fixture("story-2-ci-watch-open-and-backlog.json");
+    let steps = doc["steps"].as_array().unwrap();
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let init = store::init_store(&paths, ts("2026-12-15T18:00:00Z")).unwrap();
+
+    // Replay steps 1 (publish), 5 (show), 6 (ack), 8 (publish), 10 (publish)
+    let mut first_delivery_id = 0u64;
+    for step in steps {
+        if step["transport"] != "cli_direct" {
+            continue;
+        }
+        let op = step["request"]["op"].as_str().unwrap();
+        let caller = caller_from_fixture_context(&step["caller_context"]);
+        let t = ts(step["timestamp"].as_str().unwrap());
+        let mut req = step["request"].clone();
+        if op == "events.show" {
+            req["delivery_id"] = Value::from(first_delivery_id);
+        } else if op == "events.ack" {
+            req["expected_store_incarnation_id"] = Value::from(init.store_incarnation_id.clone());
+            req["delivery_ids"] = Value::from(vec![first_delivery_id]);
+        }
+        let (resp, ok) =
+            wire::dispatch_cli_direct_bytes(&serde_json::to_vec(&req).unwrap(), &paths, &caller, t);
+        assert!(ok, "story-2 step {} failed: {}", step["step"], resp);
+        if op == "events.publish" {
+            assert_eq!(
+                resp["canonical_sha256"], step["response"]["canonical_sha256"],
+                "story-2 step {} hash mismatch",
+                step["step"]
+            );
+            if step["step"] == 1 {
+                first_delivery_id = resp["delivery_id"].as_u64().unwrap();
+            }
+        } else if op == "events.show" {
+            assert_eq!(resp["delivery"]["acked_at"], Value::Null);
+            assert_eq!(resp["delivery"]["kind"], "checks_passed");
+        } else if op == "events.ack" {
+            assert_eq!(resp["acknowledged"], serde_json::json!([first_delivery_id]));
+            assert_eq!(resp["already_acked"], serde_json::json!([]));
+            assert_eq!(resp["not_found"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn replay_headless_four_step_pull_cli_direct() {
+    let doc = load_fixture("trace-headless-and-capability-gaps.json");
+    let scen_a = &doc["scenarios"][0];
+    let steps = scen_a["steps"].as_array().unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let init = store::init_store(&paths, ts("2026-12-15T18:00:00Z")).unwrap();
+
+    // Seed the delivery described in steps 2 & 3
+    let deploy_producer = CallerContext::RegisteredProducer {
+        name: "deploy-watcher".into(),
+        producer_namespace: "deploy-watcher".into(),
+        policy_ceiling: Policy::InboxOnly,
+        allowed_consumers: vec!["inbox:ops".into()],
+        allow_read: false,
+    };
+    let seeded = store::publish(
+        &paths,
+        &deploy_producer,
+        &agent_wake::model::PublishInput {
+            idempotency_key: "deploy:staging-v42".into(),
+            consumer_id: "inbox:ops".into(),
+            requested_policy: Policy::InboxOnly,
+            event: EventInput {
+                kind: "rollout_complete".into(),
+                occurred_at: "2026-12-15T21:10:00Z".into(),
+                subject_ref: "deploy:staging-v42".into(),
+                summary: "Staging rollout completed".into(),
+                details: serde_json::from_str(
+                    r#"{"revision":"v42","external_ref":"opaque:rollout-42"}"#,
+                )
+                .unwrap(),
+            },
+            target_scope: TargetScope::Consumer,
+            occurrence_id: None,
+        },
+        ts("2026-12-15T21:10:00Z"),
+    )
+    .unwrap();
+    let seeded_id = seeded.delivery_id;
+
+    // Step 1: snapshot
+    let s1 = &steps[0];
+    let caller1 = caller_from_fixture_context(&s1["caller_context"]);
+    let (r1, ok1) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&s1["request"]).unwrap(),
+        &paths,
+        &caller1,
+        ts(s1["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok1);
+    assert_eq!(r1["store_health"], "ready");
+    assert_eq!(r1["daemon_phase"], "offline");
+    assert_eq!(r1["cursor"], seeded_id);
+    assert_eq!(r1["unread_count"], 1);
+    assert_eq!(r1["new_unread_count"], 1);
+    assert_eq!(r1["active_timers"], 0);
+
+    // Step 2: inbox with ceiling up_to_cursor
+    let s2 = &steps[1];
+    let mut req2 = s2["request"].clone();
+    req2["up_to_cursor"] = Value::from(seeded_id);
+    let caller2 = caller_from_fixture_context(&s2["caller_context"]);
+    let (r2, ok2) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&req2).unwrap(),
+        &paths,
+        &caller2,
+        ts(s2["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok2);
+    assert_eq!(r2["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["deliveries"][0]["kind"], "rollout_complete");
+    assert_eq!(r2["deliveries"][0]["wake_status"], "not_eligible");
+    assert_eq!(r2["deliveries"][0]["acked_at"], Value::Null);
+    assert_eq!(r2["next_after_cursor"], seeded_id);
+    assert_eq!(r2["has_more"], false);
+
+    // Step 3: show (still unread)
+    let s3 = &steps[2];
+    let mut req3 = s3["request"].clone();
+    req3["delivery_id"] = Value::from(seeded_id);
+    let caller3 = caller_from_fixture_context(&s3["caller_context"]);
+    let (r3, ok3) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&req3).unwrap(),
+        &paths,
+        &caller3,
+        ts(s3["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok3);
+    assert_eq!(r3["delivery"]["details"]["revision"], "v42");
+    assert_eq!(r3["delivery"]["acked_at"], Value::Null);
+
+    // Step 4: explicit ACK with expected_store_incarnation_id
+    let s4 = &steps[3];
+    let mut req4 = s4["request"].clone();
+    req4["expected_store_incarnation_id"] = Value::from(init.store_incarnation_id);
+    req4["delivery_ids"] = Value::from(vec![seeded_id]);
+    let caller4 = caller_from_fixture_context(&s4["caller_context"]);
+    let (r4, ok4) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&req4).unwrap(),
+        &paths,
+        &caller4,
+        ts(s4["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok4);
+    assert_eq!(r4["acknowledged"], serde_json::json!([seeded_id]));
+    assert_eq!(r4["already_acked"], serde_json::json!([]));
+    assert_eq!(r4["not_found"], serde_json::json!([]));
+}
+
+#[test]
+fn replay_handshake_and_errors_all_cli_direct_examples() {
+    let doc = load_fixture("handshake-and-errors.json");
+    let examples = doc["examples"].as_array().unwrap();
+    let now = ts("2026-12-15T18:10:00Z");
+
+    for ex in examples {
+        if ex["transport"] != "cli_direct" {
+            continue;
+        }
+        let name = ex["name"].as_str().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let req = &ex["request"];
+        let profile = req["wake_profile"].as_str().unwrap();
+        let paths = ProfilePaths::resolve(Some(tmp.path()), profile).unwrap();
+        let caller = match name {
+            "snapshot_updating_maintenance_only" => CallerContext::bound_direct(
+                req["consumer_id"].as_str().unwrap(),
+                None,
+                None,
+                Policy::WakeIfOpen,
+            )
+            .unwrap(),
+            _ => caller_from_fixture_context(&ex["caller_context"]),
+        };
+
+        let mut _lock_guard = None;
+        match name {
+            "unsupported_schema_version_fail_closed" => {
+                paths.ensure_private_dirs().unwrap();
+                let conn = Connection::open(&paths.db_path).unwrap();
+                conn.pragma_update(None, "user_version", 99).unwrap();
+            }
+            "corrupt_store_fail_closed" => {
+                paths.ensure_private_dirs().unwrap();
+                fs::write(&paths.db_path, b"corrupt-bytes").unwrap();
+            }
+            "snapshot_readable_offline_and_paused_not_updating" => {
+                let op = CallerContext::local_operator(Some("seed")).unwrap();
+                store::init_store(&paths, ts("2026-12-15T18:00:00Z")).unwrap();
+                // Seed 2 deliveries so cursor >= 2 and adjust request after_cursor to 0
+                for i in 1..=2 {
+                    store::publish(
+                        &paths,
+                        &op,
+                        &agent_wake::model::PublishInput {
+                            idempotency_key: format!("k{}", i),
+                            consumer_id: "inbox:ops".into(),
+                            requested_policy: Policy::InboxOnly,
+                            event: EventInput {
+                                kind: "notice".into(),
+                                occurred_at: "2026-12-15T18:00:00Z".into(),
+                                subject_ref: format!("s{}", i),
+                                summary: "msg".into(),
+                                details: Map::new(),
+                            },
+                            target_scope: TargetScope::Consumer,
+                            occurrence_id: None,
+                        },
+                        now,
+                    )
+                    .unwrap();
+                }
+                fs::write(&paths.daemon_phase_path, r#"{"phase":"paused"}"#).unwrap();
+            }
+            "snapshot_uninitialized_creates_no_files" => {}
+            "snapshot_updating_maintenance_only" => {
+                store::init_store(&paths, now).unwrap();
+                _lock_guard = Some(paths.acquire_exclusive_migrate_lock().unwrap());
+            }
+            "store_identity_mismatch_blocks_ack_after_profile_swap" => {
+                store::init_store(&paths, now).unwrap();
+            }
+            "unsupported_feature_error"
+            | "invalid_payload_control_characters_and_size"
+            | "publisher_forbidden_from_requesting_resume"
+            | "producer_exceeds_local_policy_ceiling" => {
+                store::init_store(&paths, now).unwrap();
+            }
+            other => panic!("unexpected cli_direct example in fixture: {}", other),
+        }
+
+        let mut req_adjusted = req.clone();
+        if name == "snapshot_readable_offline_and_paused_not_updating" {
+            req_adjusted["after_cursor"] = Value::from(0);
+        }
+
+        let (resp, ok) = wire::dispatch_cli_direct_bytes(
+            &serde_json::to_vec(&req_adjusted).unwrap(),
+            &paths,
+            &caller,
+            now,
+        );
+        let expected_ok = ex["response"]["ok"].as_bool().unwrap();
+        assert_eq!(ok, expected_ok, "example {} mismatch: {}", name, resp);
+        assert_eq!(resp["protocol_version"], 1, "example {}", name);
+        if expected_ok {
+            assert_eq!(
+                resp["store_health"], ex["response"]["store_health"],
+                "example {}",
+                name
+            );
+            assert_eq!(
+                resp["daemon_phase"], ex["response"]["daemon_phase"],
+                "example {}",
+                name
+            );
+            if name == "snapshot_uninitialized_creates_no_files" {
+                assert!(!paths.profile_dir.exists());
+            }
+            if name == "snapshot_updating_maintenance_only" {
+                assert!(resp.get("unread_count").is_none());
+                assert_eq!(resp["retry_after_ms"], 500);
+            }
+        } else {
+            assert_eq!(
+                resp["error"]["code"], ex["response"]["error"]["code"],
+                "example {} error code mismatch: {}",
+                name, resp
+            );
+            assert_eq!(
+                resp["error"]["retryable"], ex["response"]["error"]["retryable"],
+                "example {} retryable mismatch",
+                name
+            );
+        }
+    }
+
+    // Also verify unsupported_protocol_version fails closed on cli_direct without creating files
+    let tmp = TempDir::new().unwrap();
+    let default_paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let (resp, ok) = wire::dispatch_cli_direct_bytes(
+        br#"{"protocol_version":2,"op":"status","wake_profile":"default"}"#,
+        &default_paths,
+        &op,
+        now,
+    );
+    assert!(!ok);
+    assert_eq!(resp["error"]["code"], "unsupported_protocol_version");
+    assert!(!tmp.path().join("profiles").exists());
+}
+
+#[test]
+fn replay_story_1_pinned_session_show_and_ack_frames() {
+    // Replay AW-08-frozen cli_direct frames from story-1-deployment-timer-open.json (steps 6–7)
+    // and story-1-deployment-timer-closed-resume.json (branch A step 8).
+    let open_doc = load_fixture("story-1-deployment-timer-open.json");
+    let open_steps = open_doc["steps"].as_array().unwrap();
+    let s6 = &open_steps[5];
+    let s7 = &open_steps[6];
+
+    let tmp1 = TempDir::new().unwrap();
+    let paths1 = ProfilePaths::resolve(Some(tmp1.path()), "default").unwrap();
+    let init1 = store::init_store(&paths1, ts("2026-12-15T18:00:00Z")).unwrap();
+    let sr = SessionRef {
+        harness: open_doc["actors"]["session_ref"]["harness"]
+            .as_str()
+            .unwrap()
+            .into(),
+        host_profile: open_doc["actors"]["session_ref"]["host_profile"]
+            .as_str()
+            .unwrap()
+            .into(),
+        session_id: open_doc["actors"]["session_ref"]["session_id"]
+            .as_str()
+            .unwrap()
+            .into(),
+    };
+    let seeded1 = store::publish(
+        &paths1,
+        &CallerContext::InternalScheduler,
+        &agent_wake::model::PublishInput {
+            idempotency_key: "timer:occ_01j9k8m5000000000000000001".into(),
+            consumer_id: open_doc["actors"]["consumer_id"].as_str().unwrap().into(),
+            requested_policy: Policy::ResumeIfClosed,
+            event: EventInput {
+                kind: "reminder".into(),
+                occurred_at: "2026-12-15T22:00:00Z".into(),
+                subject_ref: "deploy:prod-us-east-2026-12-15".into(),
+                summary: "Recheck deployment health and error budget after 4 hours".into(),
+                details: serde_json::from_str(
+                    r#"{"timer_id":"tmr_01j9k8m5000000000000000001","occurrence_id":"occ_01j9k8m5000000000000000001"}"#,
+                )
+                .unwrap(),
+            },
+            target_scope: TargetScope::Session(sr.clone()),
+            occurrence_id: Some("occ_01j9k8m5000000000000000001".into()),
+        },
+        ts("2026-12-15T22:00:00Z"),
+    )
+    .unwrap();
+
+    // Peer session on the same consumer cannot see or ACK the pinned delivery
+    let peer = CallerContext::bound_direct(
+        open_doc["actors"]["consumer_id"].as_str().unwrap(),
+        Some(SessionRef {
+            harness: "pi".into(),
+            host_profile: "default".into(),
+            session_id: "other-session".into(),
+        }),
+        None,
+        Policy::WakeIfOpen,
+    )
+    .unwrap();
+    let mut show_req = s6["request"].clone();
+    show_req["delivery_id"] = Value::from(seeded1.delivery_id);
+    let (peer_show, peer_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&show_req).unwrap(),
+        &paths1,
+        &peer,
+        ts(s6["timestamp"].as_str().unwrap()),
+    );
+    assert!(!peer_ok);
+    assert_eq!(peer_show["error"]["code"], "not_found");
+
+    // Step 6: exact pinned session caller inspects delivery via events.show (never ACKs)
+    let bound_caller = caller_from_fixture_context(&s6["caller_context"]);
+    let (show_resp, show_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&show_req).unwrap(),
+        &paths1,
+        &bound_caller,
+        ts(s6["timestamp"].as_str().unwrap()),
+    );
+    assert!(show_ok, "story-1 open step 6 failed: {}", show_resp);
+    assert_eq!(
+        show_resp["delivery"]["producer_namespace"],
+        "agent-wake:scheduler"
+    );
+    assert_eq!(show_resp["delivery"]["target_kind"], "session");
+    assert_eq!(show_resp["delivery"]["acked_at"], Value::Null);
+
+    // Step 7: exact pinned session caller explicitly ACKs delivery with expected_store_incarnation_id
+    let mut ack_req = s7["request"].clone();
+    ack_req["expected_store_incarnation_id"] = Value::from(init1.store_incarnation_id);
+    ack_req["delivery_ids"] = Value::from(vec![seeded1.delivery_id]);
+    let ack_caller = caller_from_fixture_context(&s7["caller_context"]);
+    let (ack_resp, ack_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&ack_req).unwrap(),
+        &paths1,
+        &ack_caller,
+        ts(s7["timestamp"].as_str().unwrap()),
+    );
+    assert!(ack_ok, "story-1 open step 7 failed: {}", ack_resp);
+    assert_eq!(
+        ack_resp["acknowledged"],
+        serde_json::json!([seeded1.delivery_id])
+    );
+    assert_eq!(ack_resp["already_acked"], serde_json::json!([]));
+    assert_eq!(ack_resp["not_found"], serde_json::json!([]));
+
+    // Branch A step 8 from story-1-deployment-timer-closed-resume.json
+    let closed_doc = load_fixture("story-1-deployment-timer-closed-resume.json");
+    let step8 = &closed_doc["branches"][0]["steps"][7];
+    let tmp2 = TempDir::new().unwrap();
+    let paths2 = ProfilePaths::resolve(Some(tmp2.path()), "default").unwrap();
+    let init2 = store::init_store(&paths2, ts("2026-12-15T18:00:00Z")).unwrap();
+    let seeded2 = store::publish(
+        &paths2,
+        &CallerContext::InternalScheduler,
+        &agent_wake::model::PublishInput {
+            idempotency_key: "timer:occ_01j9k8m5000000000000000002".into(),
+            consumer_id: step8["request"]["consumer_id"].as_str().unwrap().into(),
+            requested_policy: Policy::ResumeIfClosed,
+            event: EventInput {
+                kind: "reminder".into(),
+                occurred_at: "2026-12-15T22:00:00Z".into(),
+                subject_ref: "deploy:prod-us-east-2026-12-15".into(),
+                summary: "Recheck deployment health after 4 hours".into(),
+                details: Map::new(),
+            },
+            target_scope: TargetScope::Session(sr),
+            occurrence_id: Some("occ_01j9k8m5000000000000000002".into()),
+        },
+        ts("2026-12-15T22:00:00Z"),
+    )
+    .unwrap();
+    let mut step8_req = step8["request"].clone();
+    step8_req["expected_store_incarnation_id"] = Value::from(init2.store_incarnation_id);
+    step8_req["delivery_ids"] = Value::from(vec![seeded2.delivery_id]);
+    let step8_caller = caller_from_fixture_context(&step8["caller_context"]);
+    let (r8, ok8) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&step8_req).unwrap(),
+        &paths2,
+        &step8_caller,
+        ts(step8["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok8, "story-1 closed branch A step 8 failed: {}", r8);
+    assert_eq!(r8["acknowledged"], serde_json::json!([seeded2.delivery_id]));
+    assert_eq!(r8["already_acked"], serde_json::json!([]));
+    assert_eq!(r8["not_found"], serde_json::json!([]));
+}
