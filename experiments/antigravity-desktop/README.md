@@ -5,23 +5,29 @@ Repeatable, local-only probes supporting the engineering investigation in
 
 ## Safety
 
-- **No live profile mutation:** The automated headless probe runs against fresh
-  `mktemp -d` `HOME` directories and deletes them on exit.
+- **No live profile mutation:** The automated headless probe runs against a
+  fresh `mktemp -d` `HOME` directory and deletes it on exit.
 - **Ships disabled:** The manual signed-in plugin sets `"disabled": true` in
   `plugin.json` so copying it never starts a background process until you
-  explicitly enable it in Antigravity's Plugins UI or in a disposable profile.
-- **No network listeners, simulated typing, or transcript edits:** All probes
-  use Antigravity's documented sidecar IPC (`agentapi` and
-  `product.v1.ConversationService`) and local files only.
+  explicitly enable it inside an isolated profile.
+- **Documented interfaces only:** Probes use only Antigravity's documented
+  sidecar IPC (`sidecar.json`, `agentapi`, and `product.v1.ConversationService`
+  from inside a managed sidecar). No private daemon discovery files, network
+  listeners, simulated typing, or transcript edits are used.
+- **Exploratory harness only:** Do **not** adopt `manual-plugin/sidecars/wake-bridge/bridge.py`
+  as a production delivery loop; it is a one-shot manual verification harness,
+  not an implementation of Agent Wake's durable store, lease, or ACK contract.
 
 ---
 
 ## Mode 1: Automated Headless Probe (Linux x64, No Sign-In Required)
 
 Verifies `language_server agentapi` CLI flags, global vs plugin sidecar default
-enablement, routing to target conversation A (control B untouched), behavior on
-missing/deleted/archived targets, exact saved-conversation targeting across full
-App quit and relaunch, and non-sidecar `daemon/hub_*.json` behavior.
+enablement, IPC routing to target conversation A (control B untouched), behavior
+on missing/deleted/archived targets, and post-relaunch targeting of saved A
+against an explicit post-restart pre-send baseline. Because no Google account is
+signed in, executor invocation is attempted and stops at model construction;
+signed-in LLM execution and GUI behavior are not exercised by this probe.
 
 ### Prerequisites
 
@@ -44,7 +50,7 @@ chmod +x experiments/antigravity-desktop/run-headless-probe.sh
 ```
 
 Pass `--keep-home` if you want to inspect the generated disposable `HOME`
-directories (sidecar logs, `events/`, `brain/.system_generated/messages/`).
+directory (sidecar logs, `events/`, `brain/.system_generated/messages/`).
 
 ### Teardown (Mode 1)
 
@@ -60,28 +66,35 @@ rm -rf /tmp/antigravity-app
 ## Mode 2: Manual Signed-In Desktop Probe (macOS / Linux / Windows)
 
 Use this mode on a signed-in desktop machine to verify the live GUI and LLM
-scenarios that cannot run without a Google account: UI focus staying on B while
-waking A, attribution rendering, unsent composer draft preservation in A,
-pending tool approval, active-turn `Stop`, and `/schedule` timer survival across
-App quit and reopen.
+scenarios that cannot run without a Google account: real model turn completion
+correlated with a hook/request marker, UI focus staying on B while waking A,
+attribution rendering, unsent composer draft preservation in A, pending tool
+approval, active-turn `Stop`, sidecar restart/duplication with no deferred-row
+replay, and `/schedule` timer survival across App quit and reopen.
 
-### Install (disposable profile recommended)
+### Prerequisites (required)
 
-If possible, test with a disposable profile (`HOME=/tmp/agy-manual-test` on
-Linux/macOS) or copy the plugin into `~/.gemini/config/plugins/wake-probe` and
-remove it during teardown:
+- **Isolated / disposable profile:** Run with a dedicated disposable profile
+  (e.g., `AGY_HOME=/tmp/agy-manual-test` launched with `HOME="$AGY_HOME"` on
+  macOS/Linux). Never run exploratory probes against your primary live profile.
+- **Approved spend:** Signed-in turns invoke real hosted models; confirm spend
+  is approved before running `M1`–`M8`.
+
+### Install (isolated profile)
 
 ```bash
-mkdir -p "${AGY_HOME:-$HOME}/.gemini/config/plugins"
+export AGY_HOME="/tmp/agy-manual-test"
+mkdir -p "${AGY_HOME}/.gemini/config/plugins"
 cp -R experiments/antigravity-desktop/manual-plugin \
-  "${AGY_HOME:-$HOME}/.gemini/config/plugins/wake-probe"
+  "${AGY_HOME}/.gemini/config/plugins/wake-probe"
 ```
 
-Then open Antigravity Desktop App, go to **Customizations / Plugins**, and
-enable **Agent Wake Desktop Probe** (`wake-probe`). Confirm the sidecar is up:
+Launch Antigravity Desktop App with `HOME="${AGY_HOME}"`, sign into the test
+account, open **Customizations / Plugins**, and enable **Agent Wake Desktop
+Probe** (`wake-probe`). Confirm the sidecar is up:
 
 ```bash
-cat "${AGY_HOME:-$HOME}/.gemini/antigravity/sidecar_data/wake-probe/wake-bridge/data/ready.json"
+cat "${AGY_HOME}/.gemini/antigravity/sidecar_data/wake-probe/wake-bridge/data/ready.json"
 ```
 
 ### Trigger synthetic events
@@ -99,24 +112,23 @@ enqueue a synthetic wake marker targeting **A**:
 ./experiments/antigravity-desktop/send-manual-event.sh \
   "<CONV_A_UUID>" "WAKE_PROBE_AS_USER_002" as-user
 
-# Optional: test busy-turn injection (overrides preflight idle guard)
+# Manual operator-only negative check: bypass preflight idle guard to observe
+# upstream #2397 mid-turn behavior (never enable in a production adapter)
 ./experiments/antigravity-desktop/send-manual-event.sh \
   "<CONV_A_UUID>" "WAKE_PROBE_BUSY_003" default --force-busy
 ```
 
-Follow the full checklist and expected evidence in
+The harness records `"outcome": "enqueued_unconfirmed"` (`"confirmed": false`) on
+exit `0` — exit `0` only proves enqueueing, never model execution or explicit
+ACK. Follow the full checklist and expected evidence in
 [`docs/clients/antigravity-desktop.md#manual-local-verification-protocol-signed-in-desktop-app`](../../docs/clients/antigravity-desktop.md#manual-local-verification-protocol-signed-in-desktop-app).
 
 ### Teardown (Mode 2)
 
 1. Disable **Agent Wake Desktop Probe** (`wake-probe`) in Antigravity's
-   **Customizations / Plugins** page (stops the sidecar live).
-2. Remove the plugin and its runtime state:
+   **Customizations / Plugins** page (stops the sidecar live) and quit the app.
+2. Delete the isolated profile directory:
 
 ```bash
-rm -rf \
-  "${AGY_HOME:-$HOME}/.gemini/config/plugins/wake-probe" \
-  "${AGY_HOME:-$HOME}/.gemini/antigravity/sidecar_data/wake-probe"
+rm -rf "${AGY_HOME}"
 ```
-
-3. Delete synthetic test conversations A and B from Antigravity's sidebar.

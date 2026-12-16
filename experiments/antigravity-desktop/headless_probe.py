@@ -3,9 +3,12 @@
 
 Exercises the real Antigravity Desktop App Electron binary + language_server in
 an isolated temporary HOME directory without requiring Google sign-in or
-touching the operator's real ~/.gemini directory.
+touching the operator's real ~/.gemini directory. Uses only Antigravity's
+documented sidecar surface (`sidecar.json`, `agentapi`, and
+`product.v1.ConversationService` from inside a managed sidecar).
 
-Verified behaviors:
+Verified behaviors (IPC routing and executor dispatch attempt only; signed-in
+LLM execution and GUI behavior are not exercised here):
   - agentapi CLI flag surface and pre-RPC validation errors
   - global vs plugin sidecar enablement defaults
   - default `agentapi send-message` vs `--as-user` targeting:
@@ -13,14 +16,13 @@ Verified behaviors:
       * non-existent UUID
       * deleted conversation E
       * archived conversation D
-  - full App quit and relaunch exact-conversation targeting of saved A
-  - non-sidecar external client against daemon/hub_*.json (`--as-user` blocked)
+  - post-relaunch targeting of saved conversation A compared against a
+    post-restart pre-send baseline
 """
 
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import shutil
@@ -29,8 +31,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 SIDECAR_PROBE_CODE = r'''
@@ -130,21 +130,33 @@ if not os.path.exists(state_file):
     with open(os.path.join(data_dir, "phase1.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
 else:
-    # Phase 2: post-relaunch exact-conversation targeting
+    # Phase 2: post-relaunch exact-conversation targeting with explicit
+    # post-restart pre-send baseline for A.
     ids = json.load(open(state_file, encoding="utf-8"))
     idA = ids["idA"]
     idB = ids["idB"]
+    list_before = conv_rpc("ListConversations", {"includeArchived": True, "pageSize": 50})
+    get_A_before_send = conv_rpc("GetConversation", {"conversationId": idA})
+    meta_A = run_agentapi("get-conversation-metadata", idA)
+    send_A_default = run_agentapi("send-message", "--title=WakePostRelaunch", idA, "MARKER_PHASE2_DEFAULT_A")
+    get_A_after_default = conv_rpc("GetConversation", {"conversationId": idA})
+    send_A_as_user = run_agentapi("send-message", "--as-user", idA, "MARKER_PHASE2_AS_USER_A")
+    get_A_after_as_user = conv_rpc("GetConversation", {"conversationId": idA})
+    get_B_after_phase2 = conv_rpc("GetConversation", {"conversationId": idB})
+    list_after = conv_rpc("ListConversations", {"includeArchived": True, "pageSize": 50})
+
     out = {
         "phase": 2,
         "ids": ids,
-        "list_before": conv_rpc("ListConversations", {"includeArchived": True, "pageSize": 50}),
-        "meta_A": run_agentapi("get-conversation-metadata", idA),
-        "send_A_default_post_relaunch": run_agentapi("send-message", "--title=WakePostRelaunch", idA, "MARKER_PHASE2_DEFAULT_A"),
-        "get_A_after_default": conv_rpc("GetConversation", {"conversationId": idA}),
-        "send_A_as_user_post_relaunch": run_agentapi("send-message", "--as-user", idA, "MARKER_PHASE2_AS_USER_A"),
-        "get_A_after_as_user": conv_rpc("GetConversation", {"conversationId": idA}),
-        "get_B_after_phase2": conv_rpc("GetConversation", {"conversationId": idB}),
-        "list_after": conv_rpc("ListConversations", {"includeArchived": True, "pageSize": 50}),
+        "list_before": list_before,
+        "get_A_before_send": get_A_before_send,
+        "meta_A": meta_A,
+        "send_A_default_post_relaunch": send_A_default,
+        "get_A_after_default": get_A_after_default,
+        "send_A_as_user_post_relaunch": send_A_as_user,
+        "get_A_after_as_user": get_A_after_as_user,
+        "get_B_after_phase2": get_B_after_phase2,
+        "list_after": list_after,
     }
     with open(os.path.join(data_dir, "phase2.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, indent=2)
@@ -192,84 +204,6 @@ def launch_and_wait(app_bin: Path, home: Path, wait_file: Path, timeout_s: float
             proc.wait()
         subprocess.run(["pkill", "-9", "-f", str(home)], stderr=subprocess.DEVNULL, check=False)
         time.sleep(0.5)
-
-
-def run_external_control(app_bin: Path, ls_bin: Path, home: Path) -> dict:
-    """Verify non-sidecar external client against daemon/hub_*.json."""
-    env = {
-        **os.environ,
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_DATA_HOME": str(home / ".local/share"),
-        "XDG_CACHE_HOME": str(home / ".cache"),
-    }
-    proc = subprocess.Popen(
-        ["xvfb-run", "-a", str(app_bin), "--no-sandbox", "--disable-gpu"],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    result: dict = {"hub_file_found": False}
-    try:
-        deadline = time.time() + 15.0
-        hub = None
-        while time.time() < deadline:
-            files = sorted(glob.glob(str(home / ".gemini/antigravity/daemon/hub_*.json")))
-            if files:
-                hub = json.loads(Path(files[-1]).read_text(encoding="utf-8"))
-                break
-            time.sleep(0.2)
-        if hub:
-            result["hub_file_found"] = True
-            addr = f"localhost:{hub['httpPort']}"
-            csrf = hub["csrfToken"]
-            req = urllib.request.Request(
-                f"http://{addr}/product.v1.ConversationService/CreateConversation",
-                data=json.dumps({"title": "ExternalControl"}).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Connect-Protocol-Version": "1",
-                    "x-antigravity-csrf-token": csrf,
-                },
-                method="POST",
-            )
-            created = json.loads(urllib.request.urlopen(req, timeout=5).read().decode("utf-8"))
-            cid = created["conversation"]["id"]
-            ext_env = {**env, "ANTIGRAVITY_LS_ADDRESS": addr, "ANTIGRAVITY_CSRF_TOKEN": csrf}
-            r_def = subprocess.run(
-                [str(ls_bin), "agentapi", "send-message", cid, "EXT_DEFAULT"],
-                env=ext_env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            r_usr = subprocess.run(
-                [str(ls_bin), "agentapi", "send-message", "--as-user", cid, "EXT_AS_USER"],
-                env=ext_env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            result["ext_send_default_rc"] = r_def.returncode
-            result["ext_send_as_user_rc"] = r_usr.returncode
-            result["ext_send_as_user_stdout"] = r_usr.stdout.strip()
-    finally:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
-        subprocess.run(["pkill", "-9", "-f", str(home)], stderr=subprocess.DEVNULL, check=False)
-    return result
 
 
 def setup_disposable_home(home: Path) -> Path:
@@ -352,7 +286,6 @@ def main() -> int:
         return 2
 
     home = Path(tempfile.mkdtemp(prefix="agent-wake-agy-probe-"))
-    ext_home = Path(tempfile.mkdtemp(prefix="agent-wake-agy-ext-"))
     try:
         data_dir = setup_disposable_home(home)
 
@@ -370,7 +303,7 @@ def main() -> int:
             return 1
         p2 = json.loads((data_dir / "phase2.json").read_text(encoding="utf-8"))
 
-        # Check brain/.system_generated/messages for restart notice & orphaned dirs
+        # Inspect brain/.system_generated/messages for restart notice & orphaned dirs
         brain_dir = home / ".gemini/antigravity/brain"
         idA = p1["ids"]["idA"]
         idB = p1["ids"]["idB"]
@@ -387,14 +320,16 @@ def main() -> int:
             brain_dir / "00000000-0000-0000-0000-000000000000/.system_generated/messages"
         ).exists()
 
-        # Phase 3: non-sidecar external control
-        ext = run_external_control(app_bin, ls_bin, ext_home)
-
         spawns = [
             json.loads(line)
             for line in (data_dir / "spawns.jsonl").read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+
+        p1_a_end_time = p1["get_A_after_as_user"]["body"].get("state", {}).get("updateTime")
+        p2_a_presend_time = p2["get_A_before_send"]["body"].get("state", {}).get("updateTime")
+        p2_a_after_default_time = p2["get_A_after_default"]["body"].get("state", {}).get("updateTime")
+        p2_a_after_as_user_time = p2["get_A_after_as_user"]["body"].get("state", {}).get("updateTime")
 
         summary = {
             "ls_version": p1.get("ls_version"),
@@ -425,15 +360,14 @@ def main() -> int:
             "phase2_post_relaunch": {
                 "conversation_count_before": len(p2["list_before"]["body"].get("conversations", [])),
                 "conversation_count_after": len(p2["list_after"]["body"].get("conversations", [])),
+                "A_update_time_unchanged_across_restart": p2_a_presend_time == p1_a_end_time,
                 "default_post_relaunch_rc": p2["send_A_default_post_relaunch"]["rc"],
-                "as_user_post_relaunch_rc": p2["send_A_as_user_post_relaunch"]["rc"],
-                "A_update_time_advanced_after_default": (
-                    p2["get_A_after_default"]["body"]["state"].get("updateTime")
-                    != p1["get_A_after_as_user"]["body"]["state"].get("updateTime")
+                "A_update_time_advanced_after_default_vs_presend": (
+                    p2_a_after_default_time is not None and p2_a_after_default_time != p2_a_presend_time
                 ),
-                "A_update_time_advanced_after_as_user": (
-                    p2["get_A_after_as_user"]["body"]["state"].get("updateTime")
-                    != p2["get_A_after_default"]["body"]["state"].get("updateTime")
+                "as_user_post_relaunch_rc": p2["send_A_as_user_post_relaunch"]["rc"],
+                "A_update_time_advanced_after_as_user_vs_after_default": (
+                    p2_a_after_as_user_time is not None and p2_a_after_as_user_time != p2_a_after_default_time
                 ),
                 "control_B_untouched": "updateTime" not in p2["get_B_after_phase2"]["body"].get("state", {}),
                 "control_B_messages_dir_created": b_msgs_dir_exists,
@@ -441,16 +375,14 @@ def main() -> int:
                 "missing_uuid_orphan_messages_dir_created": missing_orphan_exists,
                 "server_restart_task_stop_notice_seen": restart_notice_seen,
             },
-            "external_hub_control": ext,
         }
         print(json.dumps(summary, indent=2))
         if args.keep_home:
-            print(f"# kept disposable homes: {home} and {ext_home}", file=sys.stderr)
+            print(f"# kept disposable home: {home}", file=sys.stderr)
         return 0
     finally:
         if not args.keep_home:
             shutil.rmtree(home, ignore_errors=True)
-            shutil.rmtree(ext_home, ignore_errors=True)
 
 
 if __name__ == "__main__":
