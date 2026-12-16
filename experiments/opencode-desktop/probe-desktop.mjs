@@ -484,19 +484,37 @@ async function main() {
     }
     const rpcStateTwoWin = (await server.req("POST", "/api/rpc/wake-probe/state", { input: {} })).body?.output;
     const llmBeforeD6 = mock.requests.length;
-    const twoWinDeliver = await server.req("POST", "/api/rpc/wake-probe/deliver", {
-      input: { sessionID: sessionA, text: "Two window single delivery MARKER:D6_TWO_WIN", mode: "gated" },
-    });
-    if (twoWinDeliver.body?.output?.admitted) {
+    // Fire two concurrent gated delivery requests with the same idempotency ID while both Desktop windows view A.
+    const [twoWinDeliver1, twoWinDeliver2] = await Promise.all([
+      server.req("POST", "/api/rpc/wake-probe/deliver", {
+        input: {
+          sessionID: sessionA,
+          id: "msg_01WAKEPROBEDESK00000000006",
+          text: "Two window concurrent delivery MARKER:D6_TWO_WIN",
+          mode: "gated",
+        },
+      }),
+      server.req("POST", "/api/rpc/wake-probe/deliver", {
+        input: {
+          sessionID: sessionA,
+          id: "msg_01WAKEPROBEDESK00000000006",
+          text: "Two window concurrent delivery MARKER:D6_TWO_WIN",
+          mode: "gated",
+        },
+      }),
+    ]);
+    if (twoWinDeliver1.body?.output?.admitted || twoWinDeliver2.body?.output?.admitted) {
       await waitFor(() => mock.requests.length > llmBeforeD6, { label: "D6 LLM call" });
       await waitIdle(server, sessionA);
+      await sleep(300);
     }
     results.tests.D6_multiWindow = {
       newWindowTriggered: newWinRes.triggered,
       secondWindowId: secondWinId,
       leasesWithTwoWindowsOnA: rpcStateTwoWin?.leases ?? [],
-      deliverResult: twoWinDeliver.body?.output,
+      concurrentDeliverResults: [twoWinDeliver1.body?.output, twoWinDeliver2.body?.output],
       llmCallsMade: mock.requests.length - llmBeforeD6,
+      jointDesktopTuiRaceExercised: false,
     };
 
     // D7: Close all Desktop windows with default keepServiceRunning=true -> observe Electron exit vs live server!
@@ -593,6 +611,8 @@ async function main() {
         cliExitCode: listOut.code,
         cliSawDesktopSessions: listOut.out.includes(sessionA) && listOut.out.includes(sessionB),
         sameServicePid: svcInfoAfterCli.pid === servicePid,
+        serviceId: svcInfoAfterCli.id ?? null,
+        liveTuiAttachedAndRaced: false,
       };
     }
 

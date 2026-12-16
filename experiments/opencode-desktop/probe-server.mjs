@@ -252,6 +252,7 @@ async function main() {
     const guiRes = await client.req("GET", "/api/plugin/gui?id=wake-probe");
     results.meta.serverVersion = infoRes.body?.version ?? svc1.info.version;
     results.meta.servicePid = svc1.info.pid;
+    results.meta.serviceId = svc1.info.id ?? null;
     results.tests.pluginDiscovery = {
       wakeProbeListed: wakeProbeEntry,
       guiBundleStatus: guiRes.status,
@@ -296,6 +297,7 @@ async function main() {
     const msgsA1 = (await client.req("GET", `/api/session/${sessionA}/message`)).body?.data ?? [];
     const msgsB1 = (await client.req("GET", `/api/session/${sessionB}/message`)).body?.data ?? [];
     const t1Llm = mock.requests[llmBeforeT1];
+    const t1SyntheticWireMsg = (t1Llm?.messages ?? []).find((m) => m.text.includes("EXT_WAKE_A1"));
     const synthMsgA1 = msgsA1.find((m) => m.type === "synthetic" && String(m.text ?? "").includes("EXT_WAKE_A1"));
     results.tests.T1_sameChatIdleWake = {
       httpStatus: wakeT1.status,
@@ -304,6 +306,7 @@ async function main() {
       llmStarted: Boolean(t1Llm),
       llmSawPriorHistoryA: t1Llm?.allUserTexts?.some((t) => t.includes("INIT_A")) ?? false,
       llmSawMarker: t1Llm?.latestUserText?.includes("EXT_WAKE_A1") ?? false,
+      providerWireRoleForSynthetic: t1SyntheticWireMsg?.role ?? null,
       transcriptHasSyntheticType: Boolean(synthMsgA1),
       syntheticDescription: synthMsgA1?.description ?? null,
       sessionBUntouched: msgsB1.length === msgBeforeB,
@@ -314,6 +317,9 @@ async function main() {
     };
 
     // T2: Next-turn context (`resume: false` with `queue` vs `steer`, and durable instruction entry).
+    // Measure primary provider requests, same-request co-occurrence of both markers, provider wire role,
+    // and clean idle boundary (empty inbox, inactive session, trailing idle marker, no extra turns after settle).
+    const idleCountABeforeT2 = msgsA1.filter((m) => m.type === "idle").length;
     const llmBeforeT2 = mock.requests.length;
     const queuedNextTurn = await client.req("POST", `/api/session/${sessionA}/synthetic`, {
       id: "msg_01WAKEPROBE00000000000002",
@@ -334,12 +340,25 @@ async function main() {
     await client.req("POST", `/api/session/${sessionA}/prompt`, { text: "User follow-up MARKER:USER_FOLLOWUP" });
     await waitFor(() => mock.requests.length > llmBeforeT2, { label: "T2 follow-up LLM request" });
     await waitIdle(client, sessionA);
+    await sleep(500);
     const t2Reqs = mock.requests.slice(llmBeforeT2);
-    const t2FirstRaw = JSON.stringify(t2Reqs[0]?.messages ?? []);
-    const t2AllTexts = t2Reqs.flatMap((r) => r.allUserTexts);
-    const t2LatestTexts = t2Reqs.map((r) => r.latestUserText);
+    const t2PrimaryReqs = t2Reqs.filter((r) =>
+      (r.messages ?? []).some((m) => m.text.includes("USER_FOLLOWUP") || m.text.includes("NEXT_TURN_QUEUE")),
+    );
+    const t2FirstRaw = JSON.stringify(t2PrimaryReqs[0]?.messages ?? []);
+    const t2AllTexts = t2PrimaryReqs.flatMap((r) => r.allUserTexts);
+    const t2LatestTexts = t2PrimaryReqs.map((r) => r.latestUserText);
+    const t2MsgsAfter = (await client.req("GET", `/api/session/${sessionA}/message`)).body?.data ?? [];
+    const t2InboxAfter = (await client.req("GET", `/api/session/${sessionA}/inbox`)).body?.data ?? [];
+    const t2ActiveAfter = (await client.req("GET", "/api/session/active")).body?.data ?? {};
+    const t2QueueWireMsg = t2PrimaryReqs
+      .flatMap((r) => r.messages ?? [])
+      .find((m) => m.text.includes("NEXT_TURN_QUEUE"));
+    const t2QueueTail = t2MsgsAfter[0] ?? null; // GET /message returns newest-first in v2.5.1
 
-    // Also test `delivery: "steer", resume: false` on Session B to see if steer folds into the next user turn.
+    // Also test `delivery: "steer", resume: false` on Session B to verify single primary request + clean idle boundary.
+    const msgsBBeforeT2Steer = (await client.req("GET", `/api/session/${sessionB}/message`)).body?.data ?? [];
+    const idleCountBBeforeT2 = msgsBBeforeT2Steer.filter((m) => m.type === "idle").length;
     const llmBeforeT2Steer = mock.requests.length;
     const steerNextTurn = await client.req("POST", `/api/session/${sessionB}/synthetic`, {
       id: "msg_01WAKEPROBE0000000000002B",
@@ -348,21 +367,50 @@ async function main() {
       delivery: "steer",
       resume: false,
     });
-    await sleep(400);
+    await sleep(500);
+    const steerInboxWhileDeferred = (await client.req("GET", `/api/session/${sessionB}/inbox`)).body?.data ?? [];
     const steerStayedIdle = mock.requests.length === llmBeforeT2Steer;
     await client.req("POST", `/api/session/${sessionB}/prompt`, { text: "User follow-up B MARKER:USER_FOLLOWUP_B" });
     await waitFor(() => mock.requests.length > llmBeforeT2Steer, { label: "T2 steer follow-up" });
     await waitIdle(client, sessionB);
+    await sleep(500);
     const t2SteerReqs = mock.requests.slice(llmBeforeT2Steer);
+    const t2SteerPrimaryReqs = t2SteerReqs.filter((r) =>
+      (r.messages ?? []).some((m) => m.text.includes("USER_FOLLOWUP_B") || m.text.includes("NEXT_TURN_STEER")),
+    );
+    const t2SteerMsgsAfter = (await client.req("GET", `/api/session/${sessionB}/message`)).body?.data ?? [];
+    const t2SteerInboxAfter = (await client.req("GET", `/api/session/${sessionB}/inbox`)).body?.data ?? [];
+    const t2SteerActiveAfter = (await client.req("GET", "/api/session/active")).body?.data ?? {};
+    const t2SteerWireMsg = t2SteerPrimaryReqs
+      .flatMap((r) => r.messages ?? [])
+      .find((m) => m.text.includes("NEXT_TURN_STEER"));
+    const t2SteerTail = t2SteerMsgsAfter[0] ?? null;
 
     results.tests.T2_nextTurnContext = {
       queueResumeFalse: {
         httpStatus: queuedNextTurn.status,
         stayedIdleNoLlmCall: llmAfterDeferred === llmBeforeT2,
         inboxCountWhileDeferred: inboxAfterDeferred.length,
-        llmCallsTriggeredOnUserFollowUp: t2Reqs.length,
-        latestUserTextsPerCall: t2LatestTexts,
-        deliveredOnNextUserTurn:
+        totalProviderRequestsAfterFollowUp: t2Reqs.length,
+        primaryProviderRequests: t2PrimaryReqs.length,
+        bothMarkersInSameRequest: t2PrimaryReqs.some(
+          (r) =>
+            r.allUserTexts.some((t) => t.includes("NEXT_TURN_QUEUE")) &&
+            r.allUserTexts.some((t) => t.includes("USER_FOLLOWUP")),
+        ),
+        bothMarkersInFirstPrimaryRequest:
+          Boolean(t2PrimaryReqs[0]) &&
+          t2PrimaryReqs[0].allUserTexts.some((t) => t.includes("NEXT_TURN_QUEUE")) &&
+          t2PrimaryReqs[0].allUserTexts.some((t) => t.includes("USER_FOLLOWUP")),
+        syntheticProviderWireRole: t2QueueWireMsg?.role ?? null,
+        latestUserTextsPerPrimaryCall: t2LatestTexts,
+        idleBoundariesAdded: t2MsgsAfter.filter((m) => m.type === "idle").length - idleCountABeforeT2,
+        cleanIdleBoundaryAfterSettle:
+          t2InboxAfter.length === 0 &&
+          !(sessionA in t2ActiveAfter) &&
+          t2QueueTail?.type === "idle" &&
+          t2QueueTail?.outcome === "succeeded",
+        deliveredAcrossFollowUp:
           t2AllTexts.some((t) => t.includes("NEXT_TURN_QUEUE")) &&
           t2AllTexts.some((t) => t.includes("USER_FOLLOWUP")),
       },
@@ -373,12 +421,21 @@ async function main() {
       steerResumeFalse: {
         httpStatus: steerNextTurn.status,
         stayedIdleNoLlmCall: steerStayedIdle,
-        llmCallsTriggeredOnUserFollowUp: t2SteerReqs.length,
-        latestUserTextsPerCall: t2SteerReqs.map((r) => r.latestUserText),
-        bothInSingleTurn:
-          t2SteerReqs.length === 1 &&
-          t2SteerReqs[0].allUserTexts.some((t) => t.includes("NEXT_TURN_STEER")) &&
-          t2SteerReqs[0].allUserTexts.some((t) => t.includes("USER_FOLLOWUP_B")),
+        inboxCountWhileDeferred: steerInboxWhileDeferred.length,
+        totalProviderRequestsAfterFollowUp: t2SteerReqs.length,
+        primaryProviderRequests: t2SteerPrimaryReqs.length,
+        bothMarkersInSameRequest:
+          t2SteerPrimaryReqs.length === 1 &&
+          t2SteerPrimaryReqs[0].allUserTexts.some((t) => t.includes("NEXT_TURN_STEER")) &&
+          t2SteerPrimaryReqs[0].allUserTexts.some((t) => t.includes("USER_FOLLOWUP_B")),
+        syntheticProviderWireRole: t2SteerWireMsg?.role ?? null,
+        latestUserTextsPerPrimaryCall: t2SteerPrimaryReqs.map((r) => r.latestUserText),
+        idleBoundariesAdded: t2SteerMsgsAfter.filter((m) => m.type === "idle").length - idleCountBBeforeT2,
+        cleanIdleBoundaryAfterSettle:
+          t2SteerInboxAfter.length === 0 &&
+          !(sessionB in t2SteerActiveAfter) &&
+          t2SteerTail?.type === "idle" &&
+          t2SteerTail?.outcome === "succeeded",
       },
     };
 
@@ -538,8 +595,12 @@ async function main() {
     const t6Llm = mock.requests[llmBeforeT6];
     const sessionsAfterRestart = (await client2.req("GET", "/api/session")).body?.data ?? [];
     results.tests.T6_closedSessionResume = {
+      oldServerPid: results.meta.servicePid,
       newServerPid: svc2.info.pid,
       samePid: svc2.info.pid === results.meta.servicePid,
+      serviceIdBeforeRestart: results.meta.serviceId,
+      serviceIdAfterRestart: svc2.info.id ?? null,
+      sameServiceIdAcrossRestart: (svc2.info.id ?? null) === results.meta.serviceId,
       httpStatus: resumeAfterRestart.status,
       llmSawPreRestartHistory: t6Llm?.allUserTexts?.some((t) => t.includes("INIT_A")) ?? false,
       llmSawPostRestartMarker: t6Llm?.latestUserText?.includes("POST_RESTART_A") ?? false,

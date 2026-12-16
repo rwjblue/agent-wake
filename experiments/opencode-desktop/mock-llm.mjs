@@ -78,6 +78,10 @@ export async function startMockLlm(options = {}) {
       const allUserTexts = messages
         .filter((m) => m.role === "user")
         .map((m) => extractText(m.content));
+      const messageSummaries = messages.map((m) => ({
+        role: String(m.role ?? ""),
+        text: extractText(m.content),
+      }));
 
       const record = {
         index: requests.length + 1,
@@ -86,6 +90,7 @@ export async function startMockLlm(options = {}) {
         stream: Boolean(body.stream),
         messageCount: messages.length,
         roles: messages.map((m) => m.role),
+        messages: messageSummaries,
         latestUserText,
         allUserTexts,
         afterTool,
