@@ -10,9 +10,9 @@
 ## Executive Verdict
 
 - **Same-chat idle wake** and **exact closed-session resume** are **unsupported** for local integrations in Claude Desktop Chat. No documented local MCP notification, Desktop Extension (`.mcpb`) hook, MCP App API, or `claude://` deep link can autonomously start a model turn in a specific saved Chat conversation after a tool call has returned.
-- **Local-only integration is possible for pull + explicit ACK only**, via a stdio MCP server configured in `claude_desktop_config.json` or packaged as a `.mcpb` Desktop Extension.
-- **No stable conversation identifier is exposed to local MCP integrations.** Under MCP `2026-07-28`, stdio connections are explicitly stateless and may multiplex unrelated conversations over one subprocess; neither `tools/call._meta`, MCPB `manifest.json` variable substitutions, nor MCP Apps (`io.modelcontextprotocol/ui`) `hostContext` supplies a Claude Desktop Chat conversation UUID.
-- **Live Claude Desktop runtime behavior is `unknown`** in this report because the investigation ran in a headless Linux cloud VM without Claude Desktop installed or a signed-in account. A runnable, self-tested stdio MCP + MCP Apps probe and a step-by-step local runbook are included under [`experiments/claude-desktop-chat/`](../../experiments/claude-desktop-chat/README.md), along with a paste-ready local verification issue below.
+- **Explicitly named pull + manual ACK is the safe fallback** for local-only integration, via a stdio MCP server configured in `claude_desktop_config.json` or packaged as a `.mcpb` Desktop Extension.
+- **No stable conversation identifier, no ambient process binding, and no proof an ACK came from session A.** Under MCP `2026-07-28`, stdio connections are explicitly stateless and may multiplex unrelated conversations over one subprocess; neither `tools/call._meta`, MCPB `manifest.json` variable substitutions, nor MCP Apps (`io.modelcontextprotocol/ui`) `hostContext` supplies a Claude Desktop Chat conversation UUID. A local server cannot bind a process PID to a chat or prove that an `ack` for named inbox `"chat-A"` originated from conversation A.
+- **Live Claude Desktop runtime behavior is `unknown`** in this report because the investigation ran in a headless Linux cloud VM without Claude Desktop installed or a signed-in account. A runnable, self-tested **named-inbox + broadcast negative-control** probe (`experiments/claude-desktop-chat/`) and step-by-step local runbook are included, along with a paste-ready local verification issue below.
 
 ---
 
@@ -22,12 +22,12 @@ Status vocabulary per [#10](https://github.com/rwjblue/agent-wake/issues/10): **
 
 | Capability | Status | Scope & Primary Basis | Live Desktop Status |
 | --- | --- | --- | --- |
-| **Pull** (explicit inbox read / schedule / ACK via tool call) | **documented only** | Local stdio MCP via `claude_desktop_config.json` or `.mcpb` Desktop Extension supports `tools/call` and `resources/read` ([local MCP docs](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop), [MCPB docs](https://claude.com/docs/connectors/building/mcpb)). Consumer must be explicitly named because MCP provides no conversation ID. | **unknown** (verify in Step 2 of runbook) |
-| **Passive notification** (non-turn-starting in-app notice attributed to Chat A while Chat B is focused) | **unsupported** (via local MCP) / **documented only** (out-of-band OS notification + `claude://` jump link) | MCP has no chat-targeted UI notification method; Claude explicitly omits resource subscriptions and MCP Events ([connector docs](https://claude.com/docs/connectors/building)). An external local companion daemon can emit an OS notification linking to `claude://claude.ai/chat/{conversation-id}` only if the operator manually supplies the UUID ([deep links](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)). | **unknown** (verify Step 3 & Step 4 iframe polling while B is focused) |
+| **Pull** (explicit named-inbox read / schedule / ACK via tool call — **safe fallback**) | **documented only** | Local stdio MCP via `claude_desktop_config.json` or `.mcpb` Desktop Extension supports `tools/call` and `resources/read` ([local MCP docs](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop), [MCPB docs](https://claude.com/docs/connectors/building/mcpb)). Consumer must be explicitly named because MCP provides no conversation ID and no ambient process binding. | **unknown** (verify in Step 2 of runbook) |
+| **Passive notification** (non-turn-starting in-app notice attributed to Chat A while Chat B is focused) | **unsupported** (via local MCP) / **documented only** (out-of-band OS notification + `claude://` jump link) | MCP has no chat-targeted UI notification method; Claude explicitly omits resource subscriptions and MCP Events ([connector docs](https://claude.com/docs/connectors/building)). An external local companion daemon can emit an OS notification linking to `claude://claude.ai/chat/{conversation-id}` only if the operator manually supplies the UUID ([deep links](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)). | **unknown** (broadcast negative control per method in Step 3 & Step 4 iframe polling while B is focused) |
 | **Next-turn context** (injecting fresh context automatically when the user next sends a prompt in Chat A) | **unsupported** (plain local stdio MCP) / **unknown** (via MCP Apps `ui/update-model-context`) | Plain local stdio MCP has no `UserPromptSubmit` hook in Chat and no reliable dynamic tool/resource refresh. MCP Apps (`io.modelcontextprotocol/ui`) defines `ui/update-model-context` ([ext-apps spec](https://github.com/modelcontextprotocol/ext-apps/blob/ceb8dba531b4b381f9167b850ee30c221c806e8f/specification/2026-01-26/apps.mdx)), but Anthropic's [instance supersession guide](https://claude.com/docs/connectors/building/mcp-apps/instance-supersession) describes model-context updates as data Claude reads "through a tool call, not with the user's message", and the mechanism only exists while a widget iframe is mounted in A. | **unknown** (verify in Step 4 of runbook) |
-| **Same-chat idle wake** (starting a model turn in idle Chat A after a tool call has returned, without user interaction) | **unsupported** | MCP `2026-07-28` stdio forbids server-initiated requests; Claude omits resource subscriptions, sampling, and `io.modelcontextprotocol/events`; `notifications/claude/channel` is Claude Code CLI-only ([channels reference](https://code.claude.com/docs/en/channels-reference)). MCP Apps `ui/message` requires user agreement and forbids timer-driven sends ([send messages](https://claude.com/docs/connectors/building/mcp-apps/send-messages)). Remote-connector MCP Tasks (`io.modelcontextprotocol/tasks`) exclude `claude_desktop_config.json` servers ([Claude MCP tasks](https://code.claude.com/docs/en/mcp)) and only continue an already in-flight `tools/call`, not an idle chat. | **unknown** (negative verification in Steps 3–4 of runbook) |
+| **Same-chat idle wake** (starting a model turn in idle Chat A after a tool call has returned, without user interaction) | **unsupported** | MCP `2026-07-28` stdio forbids server-initiated requests; Claude omits resource subscriptions, sampling, and `io.modelcontextprotocol/events`; `notifications/claude/channel` is Claude Code CLI-only ([channels reference](https://code.claude.com/docs/en/channels-reference)). MCP Apps `ui/message` requires user agreement and forbids timer-driven sends ([send messages](https://claude.com/docs/connectors/building/mcp-apps/send-messages)). Remote-connector MCP Tasks (`io.modelcontextprotocol/tasks`) exclude `claude_desktop_config.json` servers ([Claude MCP tasks](https://code.claude.com/docs/en/mcp)) and only continue an already in-flight `tools/call`, not an idle chat. | **unknown** (broadcast negative control in Steps 3–4 of runbook) |
 | **Exact closed-session resume** (reopening saved Chat A after app quit/relaunch and starting an attributed turn) | **unsupported** (turn start) / **documented only** (UI navigation only via `claude://`) | `claude://claude.ai/chat/{conversation-id}` launches Claude Desktop and opens the saved chat UUID ([deep links](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)), but documents no prompt/send parameter, starts no turn, and falls back to the recent chats list if the ID is invalid (not fail-closed). Scheduled tasks always open a **new session** ([scheduled tasks](https://claude.com/docs/third-party/claude-desktop/scheduled-tasks)). | **unknown** (verify in Step 5 of runbook) |
-| **Confirmation** (proving Chat A admitted the event into model context before ACK) | **unsupported** (for push/wake) / **documented only** (for explicit pull-then-ACK) | No host wake-admission callback exists. Even for MCP Apps `ui/message`, Anthropic warns that a non-error response can arrive before the user agrees and must not be treated as proof Claude read the message ([send messages](https://claude.com/docs/connectors/building/mcp-apps/send-messages)). Only explicit pull (`inbox`) followed by a separate `ack` tool call confirms model handling—and still cannot cryptographically prove *which* chat UUID called `ack`. | **unknown** (verify in Steps 2 & 4 of runbook) |
+| **Confirmation** (proving Chat A admitted the event into model context before ACK) | **unsupported** (for push/wake or session-A proof) / **documented only** (named-inbox pull-then-ACK) | No host wake-admission callback exists. Even for MCP Apps `ui/message`, Anthropic warns that a non-error response can arrive before the user agrees and must not be treated as proof Claude read the message ([send messages](https://claude.com/docs/connectors/building/mcp-apps/send-messages)). Explicit named-inbox pull (`inbox`) followed by a separate `ack` tool call is the safe fallback, but provides **no proof that the ACK came from session A** (any caller supplying that named target can read and ACK it). | **unknown** (verify in Steps 2 & 4 of runbook) |
 
 ---
 
@@ -112,9 +112,9 @@ By contrast, **Custom Remote Connectors** connect from **Anthropic's cloud infra
 
 In `schema/2026-07-28/schema.ts` (`modelcontextprotocol/modelcontextprotocol@583690ba`), `RequestMetaObject` carries only `progressToken`, `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientInfo`, `io.modelcontextprotocol/clientCapabilities`, and deprecated `io.modelcontextprotocol/logLevel`.
 
-**Consequence for Agent Wake:** A Claude Desktop Chat adapter **cannot** auto-bind an immutable `harness + profile + saved-session-id` address from the host. It has only two honest options:
-1. **Explicitly configured named inbox** (recommended for [AW-13](https://github.com/rwjblue/agent-wake/issues/23)): bind a fixed consumer name in `claude_desktop_config.json` `env` or `.mcpb` `user_config` (e.g., `AGENT_WAKE_CONSUMER=claude-desktop:work`). Multiple chats share that logical inbox unless the operator creates separate named server entries.
-2. **Per-chat opaque token in transcript** (weak): a `bind` tool mints a random consumer token that remains in Conversation A's transcript and is passed by the model on future `inbox`/`ack` calls. Because the token is unverified model input, a forked chat or copy-pasted prompt will inherit it, and the server cannot verify which Chat window is calling.
+**Consequence for Agent Wake:** A Claude Desktop Chat adapter **cannot** establish ambient binding by process (`pid`), **cannot** auto-bind an immutable `harness + profile + saved-session-id` address from the host, and **cannot** prove that an `ack` call originated from session A rather than another chat sharing the server. It has only two honest options:
+1. **Explicitly configured named-inbox pull (safe fallback, recommended for [AW-13](https://github.com/rwjblue/agent-wake/issues/23)):** bind a fixed consumer name in `claude_desktop_config.json` `env` or `.mcpb` `user_config` (e.g., `AGENT_WAKE_CONSUMER=claude-desktop:work`). Multiple chats share that logical inbox unless the operator creates separate named server entries, and ACK proves only that a caller with access to that named server acknowledged the delivery ID — not that a specific conversation UUID did.
+2. **Per-chat opaque token in transcript** (weak): a `bind` tool mints a random consumer token that remains in Conversation A's transcript and is passed by the model on future `inbox`/`ack` calls. Because the token is unverified model input, a forked chat or copy-pasted prompt will inherit it, and the server still cannot verify which Chat window is calling.
 
 ### 3. What Can a Local Extension Do *After* Its Tool Call Returns?
 
@@ -194,13 +194,13 @@ Every documented post-call surface was audited separately:
 
 ## Repeatable Probe & Offline Self-Test Evidence
 
-A self-contained, zero-dependency Node.js probe lives in [`experiments/claude-desktop-chat/`](../../experiments/claude-desktop-chat/README.md):
+A self-contained, zero-dependency Node.js **named-inbox + broadcast negative-control** probe lives in [`experiments/claude-desktop-chat/`](../../experiments/claude-desktop-chat/README.md):
 
-- `probe-server.mjs`: Dual-era stdio MCP server (`2026-07-28` + `2025-11-25`) + inline MCP App widget (`ui://agent-wake-probe/widget.html`) + authenticated loopback (`127.0.0.1`) sideband control server.
-- `trigger.mjs`: Out-of-band `publish`, `notify`, `status`, and `sanitize` CLI.
-- `self-test.mjs`: Automated offline verification suite.
+- `probe-server.mjs`: Dual-era stdio MCP server (`2026-07-28` + `2025-11-25`) + inline MCP App widget (`ui://agent-wake-probe/widget.html`) + authenticated loopback (`127.0.0.1`) sideband control server. Explicitly reports `ambientProcessBinding: false` on registration and `verifiedSessionIdentity: false` on registration and ACK.
+- `trigger.mjs`: Out-of-band `publish`, `notify`, `status`, and `sanitize` CLI. By default `notify` fans out to **all** live probe PIDs (`dispatchScope: "broadcast-all-instances"`) unless `--pid` is given (`"pid-filtered"`), and reports `"no-live-instances"` when 0 PIDs are running.
+- `self-test.mjs`: Automated offline protocol & broadcast negative-control suite. The harness supplies synthetic `chat-A`/`chat-B` labels itself; it verifies named-inbox pull/ACK, absence of ambient process binding, absence of session-A proof on ACK, multi-PID broadcast fan-out vs `--pid` filtering vs 0-PID no-recipient fallback, and individual per-method notification framing.
 
-### Sanitized Self-Test Evidence (Executed 2026-12-15 in Linux Cloud VM)
+### Sanitized Self-Test Evidence (Executed 2026-12-16 in Linux Cloud VM)
 
 Command:
 
@@ -208,18 +208,20 @@ Command:
 node -v && node --test experiments/claude-desktop-chat/self-test.mjs
 ```
 
-Observed output (proves probe protocol correctness only; does **not** prove live Claude Desktop Chat behavior):
+Observed output (proves named-inbox and broadcast negative-control protocol mechanics only; does **not** prove delivery to a verified conversation or live Claude Desktop Chat behavior):
 
 ```text
 v22.24.0
 TAP version 13
-# Subtest: MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit ACK, explicit ACK, idempotency, notifications
-ok 1 - MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit ACK, explicit ACK, idempotency, notifications
+# Subtest: MCP 2025-11-25 named-inbox pull/ACK, no ambient process binding, and per-method broadcast notifications
+ok 1 - MCP 2025-11-25 named-inbox pull/ACK, no ambient process binding, and per-method broadcast notifications
 # Subtest: MCP 2026-07-28 modern lifecycle: server/discover, subscriptions/listen correlation, cancellation
 ok 2 - MCP 2026-07-28 modern lifecycle: server/discover, subscriptions/listen correlation, cancellation
-1..2
-# tests 2
-# pass 2
+# Subtest: Broadcast negative control: multi-PID fan-out, --pid filter, cross-process ACK without session-A proof, and 0-PID no-recipient fallback
+ok 3 - Broadcast negative control: multi-PID fan-out, --pid filter, cross-process ACK without session-A proof, and 0-PID no-recipient fallback
+1..3
+# tests 3
+# pass 3
 # fail 0
 ```
 
@@ -227,7 +229,7 @@ ok 2 - MCP 2026-07-28 modern lifecycle: server/discover, subscriptions/listen co
 
 Follow [`experiments/claude-desktop-chat/README.md`](../../experiments/claude-desktop-chat/README.md) Steps 0–6 on a machine with Claude Desktop installed:
 - Back up `claude_desktop_config.json` before adding the disposable `agent-wake-probe` entry.
-- Execute Steps 1–5 across two disposable saved chats **A** and **B** (identity/multiplexing, pull+ACK, post-call notifications while B is focused, MCP App widget polling / `ui/update-model-context` / `ui/message` across idle/draft/focus-switch/Stop/relaunch, and `claude://claude.ai/chat/{uuid}` launch).
+- Execute Steps 1–5 across two disposable saved chats **A** and **B**: identity/multiplexing (confirming no ambient process binding), named-inbox pull+ACK (safe fallback, noting no session-A ACK proof), **broadcast negative-control notifications per individual method** (`message`, `resource_updated`, `resource_list`, `tool_list`, `channel`) recording which processes and which chats refresh under shared PID, separate PIDs, and no-recipient (0 live PIDs) conditions, MCP App widget polling / `ui/update-model-context` / `ui/message` across idle/draft/focus-switch/Stop/relaunch, and `claude://claude.ai/chat/{uuid}` launch.
 - Run `node experiments/claude-desktop-chat/trigger.mjs sanitize` before attaching transcript evidence.
 - Restore `claude_desktop_config.json` from backup, delete `/tmp/agent-wake-claude-desktop-probe`, and quit/relaunch Claude Desktop.
 
@@ -245,8 +247,9 @@ Follow [`experiments/claude-desktop-chat/README.md`](../../experiments/claude-de
 > **Checklist**
 > - Record exact OS, Claude Desktop version, plan tier, and account mode (legacy Chat vs Unified Claude).
 > - Run Steps 1–5 of `experiments/claude-desktop-chat/README.md` with disposable chats A and B and synthetic markers.
-> - Confirm whether local stdio negotiates `2026-07-28` (`server/discover`) or `2025-11-25` (`initialize`), whether A and B share one PID, and whether any conversation ID appears in `_meta`, `env`, or MCP Apps `hostContext`.
-> - Confirm live behavior of `notifications/*` while B is focused, MCP App `ui/update-model-context` on the next user turn, MCP App `ui/message` across idle/draft/focus-switch/Stop/relaunch, and `claude://claude.ai/chat/{uuid}` launch.
+> - Confirm whether local stdio negotiates `2026-07-28` (`server/discover`) or `2025-11-25` (`initialize`), whether A and B share one PID or use separate PIDs (with no ambient process binding), and whether any conversation ID appears in `_meta`, `env`, or MCP Apps `hostContext`.
+> - Run the Step 3 **broadcast negative control** one method at a time (`message`, `resource_updated`, `resource_list`, `tool_list`, `channel`) plus the **no-recipient (0 live PIDs)** case, recording in the Step 3 table which processes and which chats refresh (no recipient / A / B / both) under shared PID vs separate PIDs.
+> - Confirm live behavior of MCP App `ui/update-model-context` on the next user turn, MCP App `ui/message` across idle/draft/focus-switch/Stop/relaunch, and `claude://claude.ai/chat/{uuid}` launch.
 > - Update `docs/clients/claude-desktop-chat.md` capability cells from **unknown** / **documented only** to **observed** or confirmed **unsupported**, attach sanitized transcript excerpts, and complete Step 6 teardown.
 
 ### 2. Strongest Supported Adapter Follow-Up (Targets AW-13)
@@ -254,7 +257,7 @@ Follow [`experiments/claude-desktop-chat/README.md`](../../experiments/claude-de
 > **Title:** `Claude Desktop Chat adapter: package AW-13 portable stdio MCP server as an optional .mcpb Desktop Extension`
 >
 > **Body:**  
-> Based on [AW-19 (#10)](https://github.com/rwjblue/agent-wake/issues/10) (`docs/clients/claude-desktop-chat.md`), Claude Desktop Chat supports local-only **pull + explicit ACK** via stdio MCP, but does **not** support host-provided conversation IDs, same-chat idle wake, or closed-session resume.
+> Based on [AW-19 (#10)](https://github.com/rwjblue/agent-wake/issues/10) (`docs/clients/claude-desktop-chat.md`), Claude Desktop Chat's safe local fallback is **explicitly named-inbox pull + manual ACK** via stdio MCP; it does **not** support ambient process binding, host-provided conversation IDs, proof that an ACK came from session A, same-chat idle wake, or closed-session resume.
 >
 > **Scope (after [AW-13](https://github.com/rwjblue/agent-wake/issues/23) lands):**
 > - Reuse the AW-13 local stdio MCP server without adding a Claude-Desktop-specific daemon or queue.

@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 /**
- * Automated protocol self-test for the Claude Desktop Chat MCP probe.
+ * Offline protocol & broadcast negative-control self-test for the Claude
+ * Desktop Chat MCP probe.
  *
  * Runs completely locally with zero network calls and no Claude Desktop GUI.
+ * IMPORTANT: This harness supplies synthetic caller labels ("chat-A", "chat-B")
+ * directly; it verifies named-inbox pull/ACK and broadcast notification wire
+ * behavior, NOT delivery to a host-verified conversation.
+ *
  * Verifies:
- *   1. MCP 2025-11-25 legacy handshake + pull + explicit ACK + idempotency + notifications
- *   2. MCP 2026-07-28 modern handshake (server/discover + subscriptions/listen + correlated notifications + cancellation)
- *   3. Multi-conversation multiplexing over one stdio process (proving absence of conversation ID in _meta)
- *   4. MCP App widget resource (text/html;profile=mcp-app) and app-only tool visibility metadata
- *   5. Clean shutdown on stdin EOF and stdout protocol hygiene (strict JSON-RPC lines only)
+ *   1. MCP 2025-11-25 legacy handshake + named-inbox pull without implicit ACK + explicit ACK + idempotency
+ *   2. Absence of ambient process binding and absence of session-A proof on ACK
+ *   3. Broadcast negative control: multi-process fan-out without --pid, --pid filtering, no-recipient (0 live PIDs), and per-method individual notifications
+ *   4. MCP 2026-07-28 modern handshake (server/discover + subscriptions/listen + correlated notifications + cancellation)
+ *   5. MCP App widget resource (text/html;profile=mcp-app), app-only tool visibility, clean EOF shutdown, and stdout protocol hygiene
  */
 
 import assert from "node:assert/strict";
@@ -102,7 +107,7 @@ function runTrigger(stateDir, args) {
   return JSON.parse(out);
 }
 
-test("MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit ACK, explicit ACK, idempotency, notifications", async () => {
+test("MCP 2025-11-25 named-inbox pull/ACK, no ambient process binding, and per-method broadcast notifications", async () => {
   const dir = makeTempDir();
   try {
     // Publish before the MCP server starts (durable across closed session)
@@ -150,6 +155,8 @@ test("MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit AC
     const regB = await probe.waitFor((f) => f.id === 3, "register B");
 
     assert.equal(regA.result.structuredContent.pid, regB.result.structuredContent.pid);
+    assert.equal(regA.result.structuredContent.ambientProcessBinding, false);
+    assert.equal(regA.result.structuredContent.verifiedSessionIdentity, false);
     assert.deepEqual(regA.result.structuredContent.identitySignals.suspiciousMetaKeys, []);
     assert.deepEqual(regB.result.structuredContent.registeredTargetsOnThisPid, ["chat-A", "chat-B"]);
 
@@ -183,7 +190,7 @@ test("MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit AC
     const inboxB = await probe.waitFor((f) => f.id === 6, "inbox B");
     assert.equal(inboxB.result.structuredContent.count, 0);
 
-    // Explicit ACK clears pending inbox
+    // Explicit ACK clears named inbox, without proving the call originated from session A
     probe.send({
       jsonrpc: "2.0",
       id: 7,
@@ -192,6 +199,7 @@ test("MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit AC
     });
     const ackRes = await probe.waitFor((f) => f.id === 7, "ack");
     assert.deepEqual(ackRes.result.structuredContent.ackedIds, ["evt-1"]);
+    assert.equal(ackRes.result.structuredContent.verifiedSessionIdentity, false);
 
     probe.send({
       jsonrpc: "2.0",
@@ -202,41 +210,35 @@ test("MCP 2025-11-25 legacy lifecycle: publish offline, pull without implicit AC
     const inboxAfterAck = await probe.waitFor((f) => f.id === 8, "inbox after ack");
     assert.equal(inboxAfterAck.result.structuredContent.count, 0);
 
-    // Out-of-band notification trigger emits all 5 notification methods
-    const notifyRes = runTrigger(dir, [
-      "notify",
-      "--target",
-      "chat-A",
-      "--marker",
-      "WAKE-002",
-      "--methods",
-      "all",
-    ]);
-    assert.equal(notifyRes.liveInstanceCount, 1);
-    assert.equal(notifyRes.notifications[0].ok, true);
+    // Emit each individual notification method separately (broadcast negative control)
+    const perMethodCases = [
+      ["message", "WAKE-MSG", (f) => f.method === "notifications/message" && f.params.data.marker === "WAKE-MSG"],
+      ["resource_updated", "WAKE-RES-UPD", (f) => f.method === "notifications/resources/updated" && f.params.uri === "wake://inbox/chat-A"],
+      ["resource_list", "WAKE-RES-LIST", (f) => f.method === "notifications/resources/list_changed"],
+      ["tool_list", "WAKE-TOOL-LIST", (f) => f.method === "notifications/tools/list_changed"],
+      ["channel", "WAKE-CHAN", (f) => f.method === "notifications/claude/channel" && f.params.meta.marker === "WAKE_CHAN"],
+    ];
+    for (const [methodKey, marker, pred] of perMethodCases) {
+      const res = runTrigger(dir, [
+        "notify",
+        "--target",
+        "chat-A",
+        "--marker",
+        marker,
+        "--methods",
+        methodKey,
+      ]);
+      assert.equal(res.dispatchScope, "broadcast-all-instances");
+      assert.equal(res.liveInstanceCount, 1);
+      assert.equal(res.ambientProcessBinding, false);
+      assert.equal(res.notifications[0].ok, true);
+      await probe.waitFor(pred, `individual method ${methodKey}`);
+    }
 
-    await probe.waitFor((f) => f.method === "notifications/message", "notifications/message");
-    await probe.waitFor(
-      (f) => f.method === "notifications/resources/updated" && f.params.uri === "wake://inbox/chat-A",
-      "notifications/resources/updated"
-    );
-    await probe.waitFor(
-      (f) => f.method === "notifications/resources/list_changed",
-      "notifications/resources/list_changed"
-    );
-    await probe.waitFor(
-      (f) => f.method === "notifications/tools/list_changed",
-      "notifications/tools/list_changed"
-    );
-    await probe.waitFor(
-      (f) => f.method === "notifications/claude/channel",
-      "notifications/claude/channel"
-    );
-
-    // Verify dynamic tool appeared in tools/list
+    // Verify dynamic tool from tool_list appeared in tools/list
     probe.send({ jsonrpc: "2.0", id: 9, method: "tools/list", params: {} });
     const toolsRes = await probe.waitFor((f) => f.id === 9, "tools/list");
-    assert.ok(toolsRes.result.tools.some((t) => t.name === "probe_dynamic_WAKE_002"));
+    assert.ok(toolsRes.result.tools.some((t) => t.name === "probe_dynamic_WAKE_TOOL_LIST"));
 
     // Verify MCP App widget resource has spec MIME type and 2026-01-26 handshake
     probe.send({
@@ -403,6 +405,157 @@ test("MCP 2026-07-28 modern lifecycle: server/discover, subscriptions/listen cor
 
     await probe.close();
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Broadcast negative control: multi-PID fan-out, --pid filter, cross-process ACK without session-A proof, and 0-PID no-recipient fallback", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-wake-probe-bcast-"));
+  const probeA = spawnProbe(dir);
+  const probeB = spawnProbe(dir);
+  try {
+    // Initialize both processes independently
+    for (const [label, proc] of [
+      ["chat-A", probeA],
+      ["chat-B", probeB],
+    ]) {
+      proc.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: `test-${label}`, version: "0.0.1" },
+        },
+      });
+      await proc.waitFor((f) => f.id === 1, `init ${label}`);
+      proc.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      proc.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "probe_register", arguments: { target: label } },
+      });
+      await proc.waitFor((f) => f.id === 2, `register ${label}`);
+    }
+
+    const pidA = probeA.child.pid;
+    const pidB = probeB.child.pid;
+    assert.notEqual(pidA, pidB);
+
+    // 1. Without --pid, trigger.mjs fans out to ALL live probe processes (broadcast negative control)
+    const bcast = runTrigger(dir, [
+      "notify",
+      "--target",
+      "chat-A",
+      "--marker",
+      "BCAST-ALL",
+      "--methods",
+      "message",
+    ]);
+    assert.equal(bcast.dispatchScope, "broadcast-all-instances");
+    assert.equal(bcast.liveInstanceCount, 2);
+    assert.deepEqual([...bcast.targetPids].sort((a, b) => a - b), [pidA, pidB].sort((a, b) => a - b));
+    await probeA.waitFor(
+      (f) => f.method === "notifications/message" && f.params.data.marker === "BCAST-ALL",
+      "probeA broadcast receive"
+    );
+    await probeB.waitFor(
+      (f) => f.method === "notifications/message" && f.params.data.marker === "BCAST-ALL",
+      "probeB broadcast receive"
+    );
+
+    // 2. With --pid, trigger.mjs narrows fan-out to one PID only (still no verified conversation binding)
+    const filtered = runTrigger(dir, [
+      "notify",
+      "--target",
+      "chat-A",
+      "--marker",
+      "BCAST-PIDA",
+      "--methods",
+      "message",
+      "--pid",
+      String(pidA),
+    ]);
+    assert.equal(filtered.dispatchScope, "pid-filtered");
+    assert.equal(filtered.liveInstanceCount, 1);
+    assert.deepEqual(filtered.targetPids, [pidA]);
+    await probeA.waitFor(
+      (f) => f.method === "notifications/message" && f.params.data.marker === "BCAST-PIDA",
+      "probeA pid-filtered receive"
+    );
+
+    // 3. No proof an ACK came from session A: probeB (registered only as chat-B) can pull and ACK chat-A
+    probeB.send({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "probe_inbox", arguments: { target: "chat-A" } },
+    });
+    const stolenRead = await probeB.waitFor((f) => f.id === 3, "probeB reads chat-A");
+    assert.equal(stolenRead.result.structuredContent.count, 2);
+    const stolenIds = stolenRead.result.structuredContent.deliveries.map((d) => d.id);
+
+    probeB.send({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "probe_ack", arguments: { target: "chat-A", ids: stolenIds } },
+    });
+    const stolenAck = await probeB.waitFor((f) => f.id === 4, "probeB acks chat-A");
+    assert.deepEqual(stolenAck.result.structuredContent.ackedIds, stolenIds);
+    assert.equal(stolenAck.result.structuredContent.verifiedSessionIdentity, false);
+
+    // 4. Close both live processes: notify reports no-live-instances while durable named-inbox pull still works
+    await probeA.close();
+    await probeB.close();
+
+    const noRecip = runTrigger(dir, [
+      "notify",
+      "--target",
+      "chat-A",
+      "--marker",
+      "OFFLINE-FALLBACK",
+      "--methods",
+      "message",
+    ]);
+    assert.equal(noRecip.dispatchScope, "no-live-instances");
+    assert.equal(noRecip.liveInstanceCount, 0);
+    assert.deepEqual(noRecip.targetPids, []);
+    assert.deepEqual(noRecip.notifications, []);
+
+    // Safe fallback: a later explicit named-inbox pull retrieves the queued event
+    const probeLater = spawnProbe(dir);
+    try {
+      probeLater.send({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "test-later", version: "0.0.1" },
+        },
+      });
+      await probeLater.waitFor((f) => f.id === 1, "init later");
+      probeLater.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+      probeLater.send({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "probe_inbox", arguments: { target: "chat-A" } },
+      });
+      const laterInbox = await probeLater.waitFor((f) => f.id === 2, "later named pull");
+      assert.equal(laterInbox.result.structuredContent.count, 1);
+      assert.equal(laterInbox.result.structuredContent.deliveries[0].marker, "OFFLINE-FALLBACK");
+      await probeLater.close();
+    } finally {
+      if (!probeLater.child.killed) probeLater.child.kill("SIGTERM");
+    }
+  } finally {
+    if (!probeA.child.killed) probeA.child.kill("SIGTERM");
+    if (!probeB.child.killed) probeB.child.kill("SIGTERM");
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

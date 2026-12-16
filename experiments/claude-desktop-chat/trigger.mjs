@@ -2,6 +2,12 @@
 /**
  * Out-of-band trigger & inspection CLI for the Claude Desktop Chat MCP probe.
  *
+ * Named-inbox / broadcast negative-control tool:
+ * - `publish` writes to a caller-named inbox (not a verified conversation ID).
+ * - `notify` broadcasts sideband MCP notifications to ALL live probe-server.mjs
+ *   processes unless `--pid <pid>` is passed; even with `--pid`, a shared PID
+ *   multiplexes conversations and carries no ambient process-to-chat binding.
+ *
  * Commands:
  *   publish  --target <name> --marker <id> [--idempotency-key <key>] [--dir <stateDir>]
  *   notify   --target <name> --marker <id> [--methods all|message,resource_updated,resource_list,tool_list,channel] [--pid <pid>] [--dir <stateDir>]
@@ -215,6 +221,12 @@ async function main() {
     const instances = listInstances(stateDir).filter(
       (i) => !opts.pid || String(i.pid) === String(opts.pid)
     );
+    const dispatchScope =
+      instances.length === 0
+        ? "no-live-instances"
+        : opts.pid
+          ? "pid-filtered"
+          : "broadcast-all-instances";
     const deliveries = [];
     for (const inst of instances) {
       try {
@@ -232,7 +244,10 @@ async function main() {
       JSON.stringify(
         {
           published: pub,
+          dispatchScope,
+          targetPids: instances.map((i) => i.pid),
           liveInstanceCount: instances.length,
+          ambientProcessBinding: false,
           notifications: deliveries,
         },
         null,

@@ -634,13 +634,15 @@ function handleToolCall(req) {
       target,
       era: detectedEra,
       declaredExtensions,
+      ambientProcessBinding: false,
+      verifiedSessionIdentity: false,
       registeredCountOnThisPid: registeredTargets.length,
       registeredTargetsOnThisPid: registeredTargets.map((r) => r.target),
       identitySignals: signals,
       note:
         signals.suspiciousMetaKeys.length === 0
-          ? "No conversation/chat/session identifier observed in _meta."
-          : `Observed candidate identity keys in _meta: ${signals.suspiciousMetaKeys.join(", ")}`,
+          ? "No conversation/chat/session identifier observed in _meta. Target is a caller-supplied named inbox label only; no ambient process binding exists."
+          : `Observed candidate identity keys in _meta: ${signals.suspiciousMetaKeys.join(", ")}. Still verify host provenance; no ambient process binding is assumed.`,
     };
     return wrapResult(req, {
       content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -670,7 +672,13 @@ function handleToolCall(req) {
     const target = String(args.target || "");
     const ids = Array.isArray(args.ids) ? args.ids : [];
     const ackedIds = ackInbox(target, ids);
-    const payload = { target, pid: process.pid, ackedIds };
+    const payload = {
+      target,
+      pid: process.pid,
+      ackedIds,
+      verifiedSessionIdentity: false,
+      note: "ACK records that a caller passed this named target and delivery IDs; it does not prove the call originated from conversation A.",
+    };
     return wrapResult(req, {
       content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
       structuredContent: payload,

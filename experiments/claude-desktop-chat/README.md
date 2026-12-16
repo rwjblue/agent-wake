@@ -12,15 +12,20 @@ for the full investigation report, primary citations, and capability matrix.
 
 - `probe-server.mjs` — Stdio MCP server speaking both MCP `2026-07-28`
   (`server/discover`, per-request `_meta`, `subscriptions/listen`) and legacy
-  `2025-11-25` (`initialize`). Exposes synthetic inbox tools (`probe_register`,
-  `probe_inbox`, `probe_ack`), an inline MCP App widget (`probe_open_widget` /
+  `2025-11-25` (`initialize`). Exposes **named-inbox** tools (`probe_register`,
+  `probe_inbox`, `probe_ack`) where `target` is a caller-supplied label (no
+  ambient process binding and no proof an ACK came from conversation A), an
+  inline MCP App widget (`probe_open_widget` /
   `ui://agent-wake-probe/widget.html`), and a loopback-only (`127.0.0.1`)
   authenticated control endpoint so `trigger.mjs` can emit notifications from
   outside Claude Desktop after tool calls return.
-- `trigger.mjs` — Out-of-band CLI to publish synthetic markers (`publish`),
-  emit server-to-client MCP notifications (`notify`), inspect live server PIDs
-  and subscriptions (`status`), and redact local paths/usernames (`sanitize`).
-- `self-test.mjs` — Automated offline protocol verification (`node --test`).
+- `trigger.mjs` — Out-of-band CLI to publish synthetic markers to a named inbox
+  (`publish`), fan out server-to-client MCP notifications as a **broadcast
+  negative control** (`notify` — broadcasts to **all** live `probe-server.mjs`
+  PIDs unless `--pid` is passed), inspect live server PIDs and subscriptions
+  (`status`), and redact local paths/usernames (`sanitize`).
+- `self-test.mjs` — Automated offline protocol & broadcast negative-control
+  verification (`node --test`).
 
 ## Automated Protocol Self-Test (Runs Anywhere, No Desktop App Required)
 
@@ -28,10 +33,15 @@ for the full investigation report, primary citations, and capability matrix.
 node --test experiments/claude-desktop-chat/self-test.mjs
 ```
 
-This verifies the probe's wire framing, stdout hygiene, idempotency,
-pull-without-implicit-ACK semantics, `2025-11-25` and `2026-07-28` handshakes,
-subscription correlation, MCP App resource/tool metadata, and log sanitization.
-It does **not** prove live Claude Desktop Chat behavior.
+This harness supplies synthetic caller labels (`chat-A`, `chat-B`) itself to
+verify wire framing, stdout hygiene, idempotency, named-inbox pull without
+implicit ACK, explicit ACK (`verifiedSessionIdentity: false`), absence of
+ambient process binding (`ambientProcessBinding: false`), broadcast fan-out vs
+`--pid` filtering vs 0-PID no-recipient behavior across individual notification
+methods, `2025-11-25` and `2026-07-28` handshakes, subscription correlation,
+MCP App resource/tool metadata, and log sanitization. It tests a **named
+inbox** and a **broadcast negative control** — it does **not** prove delivery to
+a verified conversation or live Claude Desktop Chat behavior.
 
 ## Manual Local Verification Runbook (macOS / Windows / Linux Desktop)
 
@@ -96,15 +106,25 @@ node experiments/claude-desktop-chat/trigger.mjs status \
 - Negotiated `detectedEra` (`2026-07-28` vs `legacy`) and `declaredExtensions`
   (especially whether `io.modelcontextprotocol/tasks`, `io.modelcontextprotocol/events`,
   or `io.modelcontextprotocol/ui` appear on a local stdio server).
-- Whether **A** and **B** share one `pid` (multiplexed) or spawn separate PIDs.
+- Whether **A** and **B** share one `pid` (multiplexed) or spawn separate PIDs —
+  recording this explicitly, while remembering there is **no ambient process
+  binding** either way (`ambientProcessBinding: false`): a PID never proves
+  which conversation initiated a tool call.
 - Whether `identitySignals.suspiciousMetaKeys` and `identitySignals.envNames`
   contain any conversation UUID or session identifier.
 - Whether `activeSubscriptions` or `legacyResourceSubscriptions` is non-empty.
 
-### Step 2: Pull & Explicit ACK Baseline
+### Step 2: Named-Inbox Pull & Explicit ACK Baseline (Safe Fallback)
 
-1. From a terminal outside Claude Desktop, publish a synthetic marker to `chat-A`
-   twice with the same marker (verifying idempotency):
+> **Important identity limit:** This step tests an explicitly **named inbox**
+> (`target: "chat-A"`), which is the safe fallback for Claude Desktop Chat.
+> `probe_ack` proves only that *some* caller passed `"chat-A"` and `["evt-1"]`;
+> there is **no proof the ACK originated from session A**
+> (`verifiedSessionIdentity: false`), because chat **B** or any other caller
+> supplying `"chat-A"` can read and ACK the same inbox.
+
+1. From a terminal outside Claude Desktop, publish a synthetic marker to named
+   inbox `chat-A` twice with the same marker (verifying idempotency):
 
 ```bash
 node experiments/claude-desktop-chat/trigger.mjs publish \
@@ -120,31 +140,66 @@ node experiments/claude-desktop-chat/trigger.mjs publish \
 3. Call `probe_inbox` for `"chat-A"` a second time and verify `evt-1` is still
    pending (reading does not ACK).
 4. Ask Claude to call `probe_ack` for `"chat-A"` with `["evt-1"]`, then re-read
-   `probe_inbox` to confirm `count: 0`.
+   `probe_inbox` to confirm `count: 0` (and note `verifiedSessionIdentity: false`).
 
-### Step 3: Post-Tool-Call Notifications While B Is Focused
+### Step 3: Broadcast Negative Control — Per-Method Notifications While B Is Focused
+
+> **Why this is a broadcast negative control (not verified delivery to A):**
+> `trigger.mjs notify` writes to named inbox `chat-A` and then **fans out
+> notifications to every live `probe-server.mjs` PID** (`dispatchScope:
+> "broadcast-all-instances"`) unless `--pid <pid>` is passed. Even with
+> `--pid`, if **A** and **B** share a single PID there is still no per-chat
+> routing or ambient process binding. Test each individual notification method
+> one at a time, plus the **no-recipient (0 live PIDs)** case, so you can
+> observe exactly which processes and which chats react to each method.
 
 1. Let **A** and **B** both settle (idle, no running tool calls). Focus **B**.
-2. From a terminal outside Claude Desktop, emit all 5 server-to-client
-   notification types targeting `chat-A`:
+2. Confirm current live PIDs from Step 1 (`trigger.mjs status`) and record
+   whether **A** and **B** share one PID or have separate PIDs.
+3. Run each of the 5 notification methods **individually** (waiting 10–15 seconds
+   and checking `transcript.jsonl` after each before running the next). If **A**
+   and **B** have separate PIDs, run once without `--pid` (broadcast to all
+   PIDs) and once with `--pid <pid-from-A>` (`pid-filtered`):
+
+```bash
+for method in message resource_updated resource_list tool_list channel; do
+  node experiments/claude-desktop-chat/trigger.mjs notify \
+    --dir /tmp/agent-wake-claude-desktop-probe \
+    --target chat-A --marker "WAKE-PROBE-${method}" --methods "$method"
+  echo "Wait 15s and record which PIDs and chats refreshed for: $method"
+  read -r _
+done
+```
+
+4. Also test the **no-recipient (0 live PIDs)** case: quit Claude Desktop (or
+   confirm `trigger.mjs status` shows `liveInstances: []`), then run:
 
 ```bash
 node experiments/claude-desktop-chat/trigger.mjs notify \
   --dir /tmp/agent-wake-claude-desktop-probe \
-  --target chat-A --marker WAKE-PROBE-002 --methods all
+  --target chat-A --marker WAKE-PROBE-NO-RECIPIENT --methods message
 ```
 
-3. Wait 15 seconds without interacting with Claude Desktop. Record independently:
-   - **Recipient / attribution**: Did **B** display any notice or banner? Did **A**
-     gain an unread badge or notice in the sidebar?
-   - **Turn start**: Did a model turn start in **A** or **B**?
-   - **Protocol reaction**: Inspect `/tmp/agent-wake-claude-desktop-probe/transcript.jsonl`
-     for any `tools/list` or `resources/read` issued by Desktop after `sideband_notify`.
-   - **Dynamic tool visibility**: Switch to **A** and ask Claude to list its
-     `agent-wake-probe` tools (without restarting Desktop). Does `probe_dynamic_WAKE_PROBE_002`
-     appear and succeed?
-   - **Next-turn context**: Send an ordinary message in **A** without asking to
-     call `probe_inbox`: does Claude know about `WAKE-PROBE-002`?
+   Confirm `dispatchScope: "no-live-instances"` and `liveInstanceCount: 0`, then
+   relaunch Claude Desktop and confirm that named-inbox pull (`probe_inbox` for
+   `"chat-A"`) still retrieves `WAKE-PROBE-NO-RECIPIENT` cleanly.
+5. For **each** row below, record independently what happened in
+   `transcript.jsonl` and in the Claude Desktop UI:
+
+| Method | Process topology (`shared PID` / `separate PIDs` / `0 PIDs`) | `dispatchScope` & `targetPids` | Which PID(s) received a host refresh (`tools/list`, `resources/read`, etc.)? | Which chat(s) refreshed / showed UI change (`no recipient`, `A`, `B`, `both`)? | Turn started in A or B? |
+| --- | --- | --- | --- | --- | --- |
+| `message` (`notifications/message`) | | | | | |
+| `resource_updated` (`notifications/resources/updated`) | | | | | |
+| `resource_list` (`notifications/resources/list_changed`) | | | | | |
+| `tool_list` (`notifications/tools/list_changed`) | | | | | |
+| `channel` (`notifications/claude/channel`) | | | | | |
+| `message` with Desktop quit (no recipient) | `0 PIDs` | `no-live-instances`, `[]` | none | `no recipient` (confirm named pull recovers event after relaunch) | no |
+
+6. After the `tool_list` row, switch to **A** (without restarting Desktop) and
+   ask Claude to list its `agent-wake-probe` tools: does
+   `probe_dynamic_WAKE_PROBE_tool_list` appear and succeed?
+7. Send an ordinary message in **A** without asking to call `probe_inbox`: does
+   Claude know about any `WAKE-PROBE-*` marker as next-turn context?
 
 ### Step 4: MCP App Widget (`io.modelcontextprotocol/ui`) & Lifecycle Conditions
 
