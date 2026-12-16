@@ -1,0 +1,13 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Durable local inbox CLI (`agent-wake`) backed by private per-profile SQLite (`WAL`, `BEGIN IMMEDIATE`) supporting `init`, `status`, `events publish` (flags or `--stdin`), `events snapshot`, `events list`/`inbox`, `events show`, `events ack`, `wire` (`cli_direct` v1 JSON), `config`, and `store` backup/restore/prune commands ([#37](https://github.com/rwjblue/agent-wake/pull/37)).
+- RFC 8785 (JCS) canonicalization with SHA-256 deduplication over immutable `{ event, requested_policy, target_scope }`, 30-day minimum dedupe retention (`dedupe_retained_since`) with expired-retry quarantine, persisted `store_incarnation_id` fencing on mutations, per-delivery `wake_status` and session-pinned isolation, local-config caller authority, and static opaque wake notices ([#37](https://github.com/rwjblue/agent-wake/pull/37)).
