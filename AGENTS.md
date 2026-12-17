@@ -6,7 +6,7 @@ Install the pinned Rust (`1.100.1`) and Node.js (`22.24.0`) toolchains with `mis
 Run `./scripts/check.sh` (or `mise run check`) to execute the exact checks run
 in CI (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo test --locked`, `cargo build --locked`, `npm run typecheck`, `npm run build:pi`,
-`npm run verify:pi`, and `npm run test:pi`).
+`npm run verify:pi`, `npm run test:pi`, and `npm run test:conformance`).
 
 Use disposable `--state-dir` / `AGENT_WAKE_STATE_DIR` roots for local testing.
 Do not modify user-level profiles, push release tags, or publish packages without

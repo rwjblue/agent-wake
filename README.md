@@ -6,6 +6,8 @@ Harness-independent, local-first durable inbox and event delivery service for AI
 - **Portable timer scheduler:** [`docs/scheduler.md`](docs/scheduler.md)
 - **Portable skill & local stdio MCP server:** [`docs/mcp.md`](docs/mcp.md) · [`skills/agent-wake/SKILL.md`](skills/agent-wake/SKILL.md)
 - **Native Pi extension package:** [`packages/pi/README.md`](packages/pi/README.md) (`@rwjblue/pi-agent-wake`)
+- **Native Claude Code CLI plugin:** [`packages/claude-code/README.md`](packages/claude-code/README.md)
+- **Cross-client conformance suite:** [`docs/conformance.md`](docs/conformance.md) (`test/conformance/`)
 - **Client capability matrix:** [`docs/capabilities.md`](docs/capabilities.md)
 - **Protocol wire fixtures:** [`fixtures/protocol/README.md`](fixtures/protocol/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
@@ -140,3 +142,4 @@ This runs:
 - `npm run build:pi`
 - `npm run verify:pi`
 - `npm run test:pi`
+- `npm run test:conformance`

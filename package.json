@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "build:pi": "node scripts/build-pi.ts",
     "test:pi": "node --test test/pi/*.test.ts",
+    "test:conformance": "node --test test/conformance/*.test.ts",
     "verify:pi": "node scripts/verify-pi-package.ts"
   },
   "devDependencies": {
