@@ -7,7 +7,7 @@ use std::str::FromStr;
 use crate::error::{ApiError, ErrorCode};
 
 pub const PROTOCOL_VERSION: u64 = 1;
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 pub const MIN_READABLE_SCHEMA_VERSION: i32 = 1;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991; // 2^53 - 1
 pub const MIN_DEDUPE_RETENTION_DAYS: i64 = 30;
@@ -31,6 +31,12 @@ pub const MAX_CONFIRMATION_TIMEOUT_SECONDS: u64 = 3600;
 pub const MAX_ATTACH_CONSUMERS: usize = 64;
 pub const DEFAULT_DIAGNOSTICS_LIMIT: usize = 50;
 pub const MAX_DIAGNOSTICS_LIMIT: usize = 200;
+pub const DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 120;
+pub const MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 5;
+pub const MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 3600;
+pub const DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR: u32 = 20;
+pub const MAX_RESUME_LAUNCHES_PER_HOUR: u32 = 1000;
+pub const DEFAULT_RESUME_HANDOFF_TTL_SECONDS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1195,7 +1201,20 @@ pub struct SessionAttachResponse {
     pub session_stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_attempt: Option<HandoffAttemptInfo>,
     pub baselines: BTreeMap<String, ConsumerBaseline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffAttemptInfo {
+    pub attempt_id: String,
+    pub consumer_id: String,
+    pub occurrence_id: String,
+    pub wake_nonce: String,
+    pub delivery_ids: Vec<u64>,
+    pub notice_text: String,
+    pub state: AttemptState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1602,4 +1621,303 @@ pub struct HelloResponse {
     pub store_health: StoreHealth,
     pub daemon_phase: DaemonPhase,
     pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExclusionMechanism {
+    SqliteDeleteSharedExclusive,
+    FlockContinuous,
+}
+
+impl ExclusionMechanism {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SqliteDeleteSharedExclusive => "sqlite_delete_shared_exclusive",
+            Self::FlockContinuous => "flock_continuous",
+        }
+    }
+}
+
+impl fmt::Display for ExclusionMechanism {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExclusionMechanism {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "sqlite_delete_shared_exclusive" => Ok(Self::SqliteDeleteSharedExclusive),
+            "flock_continuous" => Ok(Self::FlockContinuous),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid exclusion_mechanism '{}'; expected sqlite_delete_shared_exclusive or flock_continuous.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LockHandoffMode {
+    #[default]
+    LauncherHeldExclusive,
+    InheritedLockFd,
+}
+
+impl LockHandoffMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LauncherHeldExclusive => "launcher_held_exclusive",
+            Self::InheritedLockFd => "inherited_lock_fd",
+        }
+    }
+}
+
+impl fmt::Display for LockHandoffMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LockHandoffMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "launcher_held_exclusive" => Ok(Self::LauncherHeldExclusive),
+            "inherited_lock_fd" => Ok(Self::InheritedLockFd),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid handoff_mode '{}'; expected launcher_held_exclusive or inherited_lock_fd.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherStdinMode {
+    #[default]
+    Null,
+    KeepOpen,
+}
+
+impl LauncherStdinMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::KeepOpen => "keep_open",
+        }
+    }
+}
+
+impl fmt::Display for LauncherStdinMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LauncherStdinMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "null" => Ok(Self::Null),
+            "keep_open" => Ok(Self::KeepOpen),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid stdin_mode '{}'; expected null or keep_open.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriterExclusionInfo {
+    pub exclusion_key: String,
+    pub mechanism: ExclusionMechanism,
+    pub held_by_launcher: bool,
+    pub handoff_mode: LockHandoffMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRegistrationRecord {
+    pub session_ref: SessionRef,
+    pub consumer_id: String,
+    pub workspace_path: String,
+    pub session_path: String,
+    pub exclusion_key: String,
+    pub exclusion_mechanism: ExclusionMechanism,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
+    pub archived: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRegisterRequest {
+    pub session_ref: SessionRef,
+    pub consumer_id: String,
+    pub workspace_path: String,
+    pub session_path: String,
+    pub exclusion_key: String,
+    pub exclusion_mechanism: ExclusionMechanism,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRegisterResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub registration: SessionRegistrationRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeUnregisterRequest {
+    pub expected_store_incarnation_id: String,
+    pub session_ref: SessionRef,
+    #[serde(default)]
+    pub archive_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeUnregisterResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub session_ref: SessionRef,
+    pub removed: bool,
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeListResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_health: StoreHealth,
+    pub daemon_phase: DaemonPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_incarnation_id: Option<Option<String>>,
+    pub registrations: Vec<SessionRegistrationRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeClaimRequest {
+    pub expected_store_incarnation_id: String,
+    pub launcher_id: String,
+    pub occurrence_id: String,
+    pub resume_grant_id: String,
+    pub session_ref: SessionRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_exclusion: Option<WriterExclusionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedResumeTarget {
+    pub harness: String,
+    pub host_profile: String,
+    pub session_id: String,
+    pub source: String,
+    pub workspace_path: String,
+    pub session_path: String,
+    pub exclusion_key: String,
+    pub exclusion_mechanism: ExclusionMechanism,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeClaimResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub owner_epoch: u64,
+    pub grant_state: String,
+    pub handoff_token: String,
+    pub state: AttemptState,
+    pub delivery_ids: Vec<u64>,
+    pub wake_nonce: String,
+    pub notice_text: String,
+    pub resolved_target: ResolvedResumeTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingResumeCandidate {
+    pub delivery_id: u64,
+    pub occurrence_id: String,
+    pub timer_id: String,
+    pub resume_grant_id: String,
+    pub consumer_id: String,
+    pub session_ref: SessionRef,
+    pub grace_until: String,
+    pub grant_expires_at: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_launcher_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumePendingResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_health: StoreHealth,
+    pub daemon_phase: DaemonPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_incarnation_id: Option<Option<String>>,
+    pub candidates: Vec<PendingResumeCandidate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeDispatchOutcome {
+    pub occurrence_id: String,
+    pub delivery_id: u64,
+    pub consumer_id: String,
+    pub session_ref: SessionRef,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_state: Option<AttemptState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRunResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub observed_at: String,
+    pub results: Vec<ResumeDispatchOutcome>,
 }

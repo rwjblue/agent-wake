@@ -6,19 +6,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
+use crate::cli_resume::{self, ResumeCommand};
 use crate::cli_wake::{self, SessionCommand, WakeCommand};
 use crate::config::{
     BoundAdapterConfig, BoundCallerConfig, CallerContext, ProfileConfig, RegisteredProducerConfig,
-    WakeSurfacePolicyConfig,
+    ResumeLauncherConfig, WakeSurfacePolicyConfig,
 };
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::mcp::{McpCapabilities, McpServer};
 use crate::model::{
-    DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
-    ExpireSpec, MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy,
-    PublishInput, ScheduleSpec, ScheduleTimerInput, SessionRef, StoreHealth, TargetScope,
-    TimerPayloadInput, TimerState,
+    DEFAULT_INBOX_LIMIT, DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+    DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT,
+    EventInput, ExclusionMechanism, ExpireSpec, LauncherStdinMode, LockHandoffMode,
+    MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy, PublishInput,
+    ScheduleSpec, ScheduleTimerInput, SessionRef, StoreHealth, TargetScope, TimerPayloadInput,
+    TimerState,
 };
 use crate::paths::{ProfilePaths, STATE_DIR_ENV};
 use crate::scheduler::{self, DEFAULT_POLL_INTERVAL_MS, RunOptions};
@@ -166,6 +169,11 @@ pub enum Command {
     Wake {
         #[command(subcommand)]
         command: WakeCommand,
+    },
+    /// Register resumable sessions, inspect pending closed-session resumes, and run safe launches.
+    Resume {
+        #[command(subcommand)]
+        command: ResumeCommand,
     },
     /// Execute a single cli_direct v1 JSON wire request from stdin and write the v1 JSON response to stdout.
     Wire,
@@ -595,6 +603,49 @@ pub enum ConfigCommand {
         /// Explicitly allow surface_visibility=headless_owned wakes on this surface.
         #[arg(long)]
         allow_headless_owned: bool,
+    },
+    /// Configure a trusted local closed-session resume launcher profile in config.json.
+    SetResumeLauncher {
+        /// Local launcher configuration ID.
+        name: String,
+        /// Harness name served by this launcher.
+        #[arg(long)]
+        harness: String,
+        /// Optional host_profile filter (omit to match any host_profile for --harness).
+        #[arg(long)]
+        host_profile: Option<String>,
+        /// Absolute path to the trusted local executable.
+        #[arg(long)]
+        executable: String,
+        /// Fixed argument passed to --executable (repeatable; supports {session_path} and {session_id}).
+        #[arg(long = "arg", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Continuous single-writer exclusion mechanism (sqlite_delete_shared_exclusive or flock_continuous).
+        #[arg(long)]
+        exclusion_mechanism: String,
+        /// Lock handoff mode (launcher_held_exclusive or inherited_lock_fd).
+        #[arg(long, default_value = "launcher_held_exclusive")]
+        handoff_mode: String,
+        /// Child stdin handling (null or keep_open; use keep_open for RPC harnesses that exit on stdin EOF).
+        #[arg(long, default_value = "null")]
+        stdin_mode: String,
+        /// Static operator-configured environment variable in KEY=VALUE form (repeatable).
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Maximum seconds to supervise a resumed child before terminating it.
+        #[arg(long, default_value_t = DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS)]
+        timeout_seconds: u64,
+        /// Maximum launches per hour allowed for this launcher (cost/runaway bound).
+        #[arg(long, default_value_t = DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR)]
+        max_launches_per_hour: u32,
+        /// Save launcher as disabled (prevents automatic dispatch).
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Remove a local closed-session resume launcher profile from config.json.
+    RemoveResumeLauncher {
+        /// Local launcher configuration ID to remove.
+        name: String,
     },
 }
 
@@ -1515,6 +1566,91 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     );
                     Ok(CmdOutput { json, human })
                 }
+                ConfigCommand::SetResumeLauncher {
+                    name,
+                    harness,
+                    host_profile,
+                    executable,
+                    args,
+                    exclusion_mechanism,
+                    handoff_mode,
+                    stdin_mode,
+                    env,
+                    timeout_seconds,
+                    max_launches_per_hour,
+                    disabled,
+                } => {
+                    let mut parsed_env = std::collections::BTreeMap::new();
+                    for item in env {
+                        let Some((k, v)) = item.split_once('=') else {
+                            return Err(ApiError::new(
+                                ErrorCode::InvalidPayload,
+                                format!(
+                                    "Invalid --env value '{}'; expected KEY=VALUE.",
+                                    sanitize_for_display(&item)
+                                ),
+                            ));
+                        };
+                        parsed_env.insert(k.to_string(), v.to_string());
+                    }
+                    let launcher_cfg = ResumeLauncherConfig {
+                        enabled: !disabled,
+                        harness: harness.clone(),
+                        host_profile: host_profile.clone(),
+                        executable: executable.clone(),
+                        args,
+                        exclusion_mechanism: ExclusionMechanism::from_str(&exclusion_mechanism)?,
+                        handoff_mode: LockHandoffMode::from_str(&handoff_mode)?,
+                        stdin_mode: LauncherStdinMode::from_str(&stdin_mode)?,
+                        env: parsed_env,
+                        timeout_seconds,
+                        max_launches_per_hour,
+                    };
+                    let mut cfg = ProfileConfig::load_optional(&config_path)?;
+                    cfg.resume_launchers.insert(name.clone(), launcher_cfg);
+                    let mut save_paths = paths.clone();
+                    save_paths.config_path = config_path.clone();
+                    cfg.save_private(&save_paths)?;
+                    let json = serde_json::json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "ok": true,
+                        "resume_launcher": name,
+                        "enabled": !disabled,
+                        "harness": harness,
+                        "host_profile": host_profile,
+                        "executable": executable,
+                        "config_path": config_path.display().to_string(),
+                    });
+                    let human = format!(
+                        "Saved resume launcher '{}' (harness={}, enabled={}) to {}\n",
+                        sanitize_for_display(&name),
+                        sanitize_for_display(&harness),
+                        !disabled,
+                        config_path.display()
+                    );
+                    Ok(CmdOutput { json, human })
+                }
+                ConfigCommand::RemoveResumeLauncher { name } => {
+                    let mut cfg = ProfileConfig::load_optional(&config_path)?;
+                    let removed = cfg.resume_launchers.remove(&name).is_some();
+                    let mut save_paths = paths.clone();
+                    save_paths.config_path = config_path.clone();
+                    cfg.save_private(&save_paths)?;
+                    let json = serde_json::json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "ok": true,
+                        "resume_launcher": name,
+                        "removed": removed,
+                        "config_path": config_path.display().to_string(),
+                    });
+                    let human = format!(
+                        "{} resume launcher '{}' in {}\n",
+                        if removed { "Removed" } else { "No" },
+                        sanitize_for_display(&name),
+                        config_path.display()
+                    );
+                    Ok(CmdOutput { json, human })
+                }
             }
         }
         Command::Store { command } => {
@@ -1581,6 +1717,10 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
         }
         Command::Wake { command } => {
             let (json, human) = cli_wake::run_wake(&paths, &caller, command)?;
+            Ok(CmdOutput { json, human })
+        }
+        Command::Resume { command } => {
+            let (json, human) = cli_resume::execute_resume_command(&paths, &caller, command)?;
             Ok(CmdOutput { json, human })
         }
         Command::Wire | Command::Mcp => unreachable!("handled above"),

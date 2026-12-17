@@ -836,6 +836,11 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
 
     let started = Instant::now();
     let max_runtime = opts.max_runtime_ms.map(StdDuration::from_millis);
+    let shutdown_cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut active_resume_workers: std::collections::HashMap<
+        (String, String, String),
+        thread::JoinHandle<()>,
+    > = std::collections::HashMap::new();
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Utc::now();
@@ -851,7 +856,34 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
                     err.message
                 );
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                shutdown_cancel.store(true, Ordering::SeqCst);
+                for (_, handle) in active_resume_workers {
+                    let _ = handle.join();
+                }
+                return Err(err);
+            }
+        }
+
+        // Reap completed resume workers and dispatch any ready closed-session resumes on
+        // per-session threads so long-running child launches never stall timer ticks.
+        let finished_keys: Vec<(String, String, String)> = active_resume_workers
+            .iter()
+            .filter(|(_, h)| h.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished_keys {
+            if let Some(handle) = active_resume_workers.remove(&key) {
+                let _ = handle.join();
+            }
+        }
+        if !STOP_REQUESTED.load(Ordering::SeqCst) {
+            dispatch_ready_resumes(
+                paths,
+                now,
+                &mut active_resume_workers,
+                std::sync::Arc::clone(&shutdown_cancel),
+            );
         }
 
         if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -886,7 +918,95 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
         thread::sleep(StdDuration::from_millis(wait_ms));
     }
 
+    shutdown_cancel.store(true, Ordering::SeqCst);
+    for (_, handle) in active_resume_workers {
+        let _ = handle.join();
+    }
+
     Ok(())
+}
+
+fn dispatch_ready_resumes(
+    paths: &ProfilePaths,
+    now: DateTime<Utc>,
+    active_workers: &mut std::collections::HashMap<
+        (String, String, String),
+        thread::JoinHandle<()>,
+    >,
+    shutdown_cancel: std::sync::Arc<AtomicBool>,
+) {
+    let cfg = match crate::config::ProfileConfig::load_optional(&paths.config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "agent-wake scheduler failed to load config for resume dispatch ({}): {}",
+                err.code.as_str(),
+                err.message
+            );
+            return;
+        }
+    };
+    if !cfg.has_enabled_resume_launchers() {
+        return;
+    }
+    let (store_incarnation_id, candidates) =
+        match crate::resume::list_ready_resume_candidates(paths, now) {
+            Ok(Some(v)) => v,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!(
+                    "agent-wake scheduler failed to inspect pending resumes ({}): {}",
+                    err.code.as_str(),
+                    err.message
+                );
+                return;
+            }
+        };
+    for candidate in candidates {
+        let key = (
+            candidate.session_ref.harness.clone(),
+            candidate.session_ref.host_profile.clone(),
+            candidate.session_ref.session_id.clone(),
+        );
+        if active_workers.contains_key(&key) {
+            continue;
+        }
+        let worker_paths = paths.clone();
+        let worker_caller = crate::config::CallerContext::InternalScheduler;
+        let worker_inc = store_incarnation_id.clone();
+        let worker_cancel = std::sync::Arc::clone(&shutdown_cancel);
+        let handle = thread::spawn(move || {
+            let cancel_check =
+                || STOP_REQUESTED.load(Ordering::SeqCst) || worker_cancel.load(Ordering::SeqCst);
+            match crate::resume::run_single_candidate_with_cancel(
+                &worker_paths,
+                &worker_caller,
+                &worker_inc,
+                &candidate,
+                &cancel_check,
+            ) {
+                Ok(outcome) => {
+                    if outcome.outcome != "launched_confirmed" {
+                        eprintln!(
+                            "agent-wake scheduler resume delivery #{} ({}): {} ({})",
+                            outcome.delivery_id,
+                            outcome.occurrence_id,
+                            outcome.outcome,
+                            outcome.reason.as_deref().unwrap_or("none")
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "agent-wake scheduler resume worker error ({}): {}",
+                        err.code.as_str(),
+                        err.message
+                    );
+                }
+            }
+        });
+        active_workers.insert(key, handle);
+    }
 }
 
 /// Spawns `agent-wake scheduler run` detached in the background for the active profile and waits

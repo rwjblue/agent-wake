@@ -40,8 +40,8 @@ All agent-callable tools invoke `agent-wake` with `BoundAgent` scoping (`--as-bo
 
 ### Slash commands (`/agent-wake`)
 
-- `/agent-wake status` — show session binding, lease role (`owner`/`standby`), unread deliveries, scheduled timers, scheduler status, and active guards.
-- `/agent-wake schedule <delay|rfc3339> <summary...>` — schedule a `wake_if_open` reminder for this saved session.
+- `/agent-wake status` — show session binding, lease role (`owner`/`standby`), cooperative writer lock and resume registration status, unread deliveries, scheduled timers, scheduler status, and active guards.
+- `/agent-wake schedule [--resume] <delay|rfc3339> <summary...>` — schedule a `wake_if_open` reminder (or, with `--resume`, an operator-authorized `resume_if_closed` reminder that can reopen this exact closed chat via a configured local launcher).
 - `/agent-wake timers [all]` — list scheduled or settled reminders.
 - `/agent-wake cancel <timer_id>` — cancel a scheduled reminder.
 - `/agent-wake inbox [all|<delivery_id>]` — inspect unread or all deliveries (or one delivery's full structured details payload) without acknowledging them.
@@ -58,6 +58,48 @@ All agent-callable tools invoke `agent-wake` with `BoundAgent` scoping (`--as-bo
 - **Stopping automatic turns:** Pressing Escape/Stop during a turn or running `/agent-wake stop` sets `session_stopped` in Agent Wake and suppresses further automatic wakes until you send a new human message or run `/agent-wake resume`.
 - **Guards and coordination:** Automatic wakes defer through active editor drafts (`getEditorText()`), pending UI prompts/approvals (`ui_prompt_start`/`ui_prompt_end`), active turns, queued messages, input preflight, standby views (single-owner `owner_epoch` lease), and sibling Pi extensions using `Symbol.for("pi.idle-wake.v1")`. All guards are rechecked synchronously after `wake.mark_dispatching` with zero `await`s before `pi.sendMessage`.
 - **Confirmation boundary:** The extension injects a transient `wake_nonce` correlation marker in `context` (without mutating persisted session history) and verifies it in `before_provider_request` before calling `wake.confirm(payload_marker_observed)`. If a context transform drops the marker before `before_provider_request`, the attempt is marked `unconfirmed` without blind retry and surfaced to the operator while keeping the delivery unread in `/agent-wake inbox`. Note Pi's documented host ceiling: a *later* extension's `before_provider_request` hook runs after this hook and could still rewrite the outgoing payload.
+- **Closed-session resume & ownership boundary:** Saved Pi sessions hold a cooperative multi-view SQLite `DELETE`-mode `SHARED` live writer lock (`<state_root>/locks/writer-<sha256>.sqlite3` and its companion child lock) and register their exact `.jsonl` path, workspace directory, and exclusion key locally (`resume.register`). When a due operator-authorized `resume_if_closed` timer fires and no live view holds the lease or `SHARED` lock, the configured launcher acquires `EXCLUSIVE` on the primary lock, hands a single-use `handoff_token` plus companion child lock and lifeline pipe to `pi --session <abs-path> --mode rpc`, confirms one wake turn via `payload_marker_observed` while renewing its lease, detaches, and exits without replaying older backlog. If you try to open that chat in Pi while a resumed run holds the exclusive lock, Pi notifies you and closes the view cleanly without writing to `.jsonl`. **Boundary:** unmanaged Pi processes launched without this extension (for example `pi --no-extensions --session <path>`) do not acquire the cooperative lock and are outside the managed ownership boundary.
+
+## Closed-Session Resume Setup
+
+To allow `/agent-wake schedule --resume ...` reminders to reopen a closed Pi chat automatically:
+
+1. **Configure a local Pi resume launcher** (note `--stdin-mode keep_open` is required because `pi --mode rpc` exits on stdin EOF before the wake turn confirms):
+
+```bash
+PI_BIN="$(command -v pi)"
+EXT_PATH="/abs/path/to/installed/@rwjblue/pi-agent-wake"
+
+agent-wake config set-resume-launcher pi-local \
+  --harness pi \
+  --executable "$PI_BIN" \
+  --arg --session \
+  --arg '{session_path}' \
+  --arg --mode \
+  --arg rpc \
+  --arg -e \
+  --arg "$EXT_PATH" \
+  --exclusion-mechanism sqlite_delete_shared_exclusive \
+  --stdin-mode keep_open \
+  --timeout-seconds 120 \
+  --max-launches-per-hour 10
+```
+
+2. **Start the profile scheduler** (so due reminders fire and launch automatically while Pi is closed):
+
+```bash
+agent-wake scheduler start
+```
+
+3. **Open a saved Pi chat and schedule a resume-enabled reminder:**
+
+```text
+/agent-wake schedule --resume 4h Recheck deployment health
+```
+
+Opening the chat registers it automatically; confirm with `agent-wake resume list` and inspect due candidates with `agent-wake resume pending` (or trigger a manual one-shot pass with `agent-wake resume run`).
+
+4. **If a resumed launch fails or times out mid-turn:** Agent Wake marks the attempt `interrupted` (`launched_interrupted`) and stops retrying automatically while leaving the reminder unread in your inbox. Inspect with `agent-wake wake diagnostics` and resolve with `/agent-wake recover <attempt_id> dismiss` (or `retry --verified-old-sender-stopped` once you have confirmed no earlier Pi process is still running).
 
 ## Environment Variables
 

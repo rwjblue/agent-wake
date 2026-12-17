@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,50 @@ impl ProfilePaths {
         create_private_dir(&profiles_dir)?;
         create_private_dir(&self.profile_dir)?;
         Ok(())
+    }
+
+    /// Ensures the private `locks/` directory under `state_root` exists (`0o700` on Unix).
+    /// Writer exclusion locks live under `state_root/locks/` so two profiles sharing the same
+    /// `state_root` and targeting the same canonical writable history share one OS lock file.
+    pub fn ensure_locks_dir(&self) -> Result<PathBuf> {
+        if !path_exists_checked(&self.state_root)? {
+            create_private_dir(&self.state_root)?;
+        }
+        let locks_dir = self.state_root.join("locks");
+        create_private_dir(&locks_dir)?;
+        Ok(locks_dir)
+    }
+
+    /// Deterministic private path for a continuous single-writer exclusion lock keyed strictly by
+    /// the SHA-256 digest of `exclusion_key`.
+    pub fn writer_lock_path(&self, exclusion_key: &str, ext: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(exclusion_key.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        self.state_root
+            .join("locks")
+            .join(format!("writer-{}.{}", hex, ext))
+    }
+
+    /// Deterministic private companion lock path held exclusively by a spawned resume child so
+    /// writer exclusion survives unexpected launcher death without any gap.
+    pub fn writer_child_lock_path(&self, exclusion_key: &str, ext: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(exclusion_key.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        self.state_root
+            .join("locks")
+            .join(format!("writer-{}.child.{}", hex, ext))
     }
 
     /// Acquires a non-blocking shared lock on `migrate.lock` if the lock file already exists,

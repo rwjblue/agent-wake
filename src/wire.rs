@@ -8,16 +8,18 @@ use crate::jcs::parse_strict_json_bytes;
 use crate::model::{
     AttachMode, Capabilities, ClearStopSource, ConfirmationCorrelation, DEFAULT_DIAGNOSTICS_LIMIT,
     DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
-    ExpireSpec, HelloResponse, LocalReadiness, MAX_ACK_BATCH, MAX_DIAGNOSTICS_LIMIT,
-    MAX_INBOX_LIMIT, MAX_SAFE_INT, MAX_TIMER_LIST_LIMIT, ObservedEvidence, PROTOCOL_VERSION,
-    Policy, PublishInput, RecoverDisposition, SCHEMA_VERSION, ScheduleSpec, ScheduleTimerInput,
-    SessionAttachRequest, SessionDetachRequest, SessionHeartbeatRequest, SessionRebindRequest,
-    SessionRef, SurfaceVisibility, TargetScope, TimerPayloadInput, TimerState, TurnOutcome,
-    WakeClaimRequest, WakeConfirmRequest, WakeDeferRequest, WakeMarkDispatchingRequest,
-    WakeRecoverRequest, WakeReleaseUnsentRequest, WakeReportOutcome, WakeReportRequest,
-    WakeTurnSettledRequest,
+    ExclusionMechanism, ExpireSpec, HelloResponse, LocalReadiness, LockHandoffMode, MAX_ACK_BATCH,
+    MAX_DIAGNOSTICS_LIMIT, MAX_INBOX_LIMIT, MAX_SAFE_INT, MAX_TIMER_LIST_LIMIT, ObservedEvidence,
+    PROTOCOL_VERSION, Policy, PublishInput, RecoverDisposition, ResumeClaimRequest,
+    ResumeRegisterRequest, ResumeUnregisterRequest, SCHEMA_VERSION, ScheduleSpec,
+    ScheduleTimerInput, SessionAttachRequest, SessionDetachRequest, SessionHeartbeatRequest,
+    SessionRebindRequest, SessionRef, SurfaceVisibility, TargetScope, TimerPayloadInput,
+    TimerState, TurnOutcome, WakeClaimRequest, WakeConfirmRequest, WakeDeferRequest,
+    WakeMarkDispatchingRequest, WakeRecoverRequest, WakeReleaseUnsentRequest, WakeReportOutcome,
+    WakeReportRequest, WakeTurnSettledRequest, WriterExclusionInfo,
 };
 use crate::paths::ProfilePaths;
+use crate::resume;
 use crate::store::{self, InboxQuery};
 use crate::timers::{self, TimerListQuery};
 use crate::validate::{FORBIDDEN_COMMAND_FIELDS, sanitize_for_display, validate_wake_profile};
@@ -856,6 +858,142 @@ fn dispatch_inner(
             let resp = wake::wake_diagnostics(paths, caller, &query, now)?;
             to_value(resp)
         }
+        "resume.register" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "session_ref",
+                    "consumer_id",
+                    "workspace_path",
+                    "session_path",
+                    "exclusion_key",
+                    "exclusion_mechanism",
+                    "launcher_id",
+                    "archived",
+                ],
+            )?;
+            let req = ResumeRegisterRequest {
+                session_ref: require_session_ref(obj, "session_ref")?,
+                consumer_id: require_str(obj, "consumer_id")?.to_string(),
+                workspace_path: require_str(obj, "workspace_path")?.to_string(),
+                session_path: require_str(obj, "session_path")?.to_string(),
+                exclusion_key: require_str(obj, "exclusion_key")?.to_string(),
+                exclusion_mechanism: ExclusionMechanism::from_str(require_str(
+                    obj,
+                    "exclusion_mechanism",
+                )?)?,
+                launcher_id: optional_str(obj, "launcher_id")?.map(str::to_string),
+                archived: optional_bool(obj, "archived")?.unwrap_or(false),
+            };
+            let resp = resume::resume_register(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "resume.unregister" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "session_ref",
+                    "archive_only",
+                ],
+            )?;
+            let req = ResumeUnregisterRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                session_ref: require_session_ref(obj, "session_ref")?,
+                archive_only: optional_bool(obj, "archive_only")?.unwrap_or(false),
+            };
+            let resp = resume::resume_unregister(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "resume.list" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "consumer_id",
+                    "harness",
+                ],
+            )?;
+            let resp = resume::resume_list(
+                paths,
+                caller,
+                optional_str(obj, "consumer_id")?,
+                optional_str(obj, "harness")?,
+            )?;
+            to_value(resp)
+        }
+        "resume.pending" => {
+            reject_unknown_fields(obj, &["protocol_version", "op", "wake_profile"])?;
+            let resp = resume::resume_pending(paths, caller, now)?;
+            to_value(resp)
+        }
+        "resume.claim" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "launcher_id",
+                    "occurrence_id",
+                    "resume_grant_id",
+                    "session_ref",
+                    "writer_exclusion",
+                    "handoff_ttl_seconds",
+                ],
+            )?;
+            let writer_exclusion = match obj.get("writer_exclusion") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(m)) => {
+                    reject_unknown_fields(
+                        m,
+                        &[
+                            "exclusion_key",
+                            "mechanism",
+                            "held_by_launcher",
+                            "handoff_mode",
+                        ],
+                    )?;
+                    Some(WriterExclusionInfo {
+                        exclusion_key: require_str(m, "exclusion_key")?.to_string(),
+                        mechanism: ExclusionMechanism::from_str(require_str(m, "mechanism")?)?,
+                        held_by_launcher: optional_bool(m, "held_by_launcher")?.unwrap_or(false),
+                        handoff_mode: match optional_str(m, "handoff_mode")? {
+                            Some(s) => LockHandoffMode::from_str(s)?,
+                            None => LockHandoffMode::LauncherHeldExclusive,
+                        },
+                    })
+                }
+                Some(_) => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        "Field 'writer_exclusion' must be an object.",
+                    ));
+                }
+            };
+            let req = ResumeClaimRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                launcher_id: require_str(obj, "launcher_id")?.to_string(),
+                occurrence_id: require_str(obj, "occurrence_id")?.to_string(),
+                resume_grant_id: require_str(obj, "resume_grant_id")?.to_string(),
+                session_ref: require_session_ref(obj, "session_ref")?,
+                writer_exclusion,
+                handoff_ttl_seconds: optional_u64(obj, "handoff_ttl_seconds")?,
+            };
+            let resp = resume::resume_claim(paths, caller, &req, now)?;
+            to_value(resp)
+        }
         "events.follow" => Err(ApiError::new(
             ErrorCode::UnsupportedFeature,
             "Operation 'events.follow' requires optional push-hint support not enabled in direct CLI mode; use 'events.snapshot'.",
@@ -1333,6 +1471,7 @@ fn handle_hello(
             "inbox_paging".to_string(),
             "one_shot_timers".to_string(),
             "wake_leases".to_string(),
+            "resume_grants".to_string(),
         ],
     };
     to_value(resp)
