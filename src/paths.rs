@@ -136,17 +136,30 @@ impl ProfilePaths {
     }
 
     /// Acquires a non-blocking exclusive lock on `scheduler.lock`, electing at most one active
-    /// timer-firing scheduler process for this profile without blocking direct CLI SQLite access.
+    /// resident scheduler process for this profile without blocking direct CLI SQLite access.
+    ///
+    /// Retries briefly (up to 150 ms) on `WouldBlock` so transient shared lock probes from
+    /// concurrent read-only CLI commands never cause a false `lease_held_by_other`.
     pub fn try_acquire_scheduler_lock(&self) -> Result<Option<FileLockGuard>> {
         self.ensure_private_dirs()?;
         let file = open_private_rw(&self.scheduler_lock_path)?;
-        match try_flock(&file, true) {
-            Ok(true) => Ok(Some(FileLockGuard { file })),
-            Ok(false) => Ok(None),
-            Err(e) => Err(ApiError::new(
-                ErrorCode::StoreUnreadable,
-                format!("Failed to acquire scheduler.lock: {}", e),
-            )),
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match try_flock(&file, true) {
+                Ok(true) => return Ok(Some(FileLockGuard { file })),
+                Ok(false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => {
+                    return Err(ApiError::new(
+                        ErrorCode::StoreUnreadable,
+                        format!("Failed to acquire scheduler.lock: {}", e),
+                    ));
+                }
+            }
         }
     }
 

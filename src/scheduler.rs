@@ -56,6 +56,13 @@ pub struct ExpiredTimerOutcome {
     pub consumer_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedTimerError {
+    pub timer_id: String,
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickResult {
     pub protocol_version: u64,
@@ -64,6 +71,8 @@ pub struct TickResult {
     pub fired: Vec<FiredTimerOutcome>,
     pub expired: Vec<ExpiredTimerOutcome>,
     pub grants_revoked: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<SkippedTimerError>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +158,7 @@ where
             fired: Vec::new(),
             expired: Vec::new(),
             grants_revoked: 0,
+            errors: Vec::new(),
         });
     }
 
@@ -178,18 +188,44 @@ where
 
     let mut fired = Vec::new();
     let mut expired = Vec::new();
+    let mut errors = Vec::new();
 
     for timer_id in candidate_ids {
         before_settle(&timer_id)?;
-        match settle_single_timer(&mut conn, &timer_id, now, &now_str, now_ms)? {
-            SettleOutcome::Skipped => {}
-            SettleOutcome::Fired(outcome) => fired.push(outcome),
-            SettleOutcome::Expired(outcome) => expired.push(outcome),
+        match settle_single_timer(&mut conn, &timer_id, now, &now_str, now_ms) {
+            Ok(SettleOutcome::Skipped) => {}
+            Ok(SettleOutcome::Fired(outcome)) => fired.push(outcome),
+            Ok(SettleOutcome::Expired(outcome)) => expired.push(outcome),
+            Err(err) if err.code == ErrorCode::CorruptStore && err.details.is_none() => {
+                // Row-level corrupt column data: isolate this timer so healthy reminders behind it
+                // continue firing and the resident scheduler never crash-loops.
+                eprintln!(
+                    "agent-wake scheduler skipping corrupt timer '{}': {}",
+                    timer_id, err.message
+                );
+                errors.push(SkippedTimerError {
+                    timer_id,
+                    code: err.code.as_str().to_string(),
+                    message: err.message,
+                });
+            }
+            Err(err) => return Err(err),
         }
     }
 
     // Revoke any active resume grants whose grace window has elapsed (`docs/protocol.md` §6.3.3).
-    let grants_revoked = {
+    // Check read-only first so idle ticks perform zero write transactions.
+    let has_expired_grants: bool = conn
+        .query_row(
+            "SELECT 1 FROM resume_grants WHERE state = 'active' AND grant_expires_at_unix_ms < ?1 LIMIT 1",
+            params![now_ms],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "scheduler check expired grants"))?
+        .unwrap_or(false);
+
+    let grants_revoked = if has_expired_grants {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| map_sqlite_err(e, "scheduler revoke grants begin"))?;
@@ -203,6 +239,8 @@ where
         tx.commit()
             .map_err(|e| map_sqlite_err(e, "scheduler revoke grants commit"))?;
         n
+    } else {
+        0
     };
 
     if !fired.is_empty() || !expired.is_empty() || grants_revoked > 0 {
@@ -216,6 +254,7 @@ where
         fired,
         expired,
         grants_revoked,
+        errors,
     })
 }
 
@@ -341,14 +380,43 @@ fn settle_single_timer(
         return Ok(SettleOutcome::Skipped);
     }
 
-    // 3. Due (`now >= fire_at` and not expired): evaluate grace window (`now <= grace_until` inclusive).
-    let requested_policy = Policy::from_str(&row.requested_policy)?;
+    // 3. Due (`now >= fire_at` and not expired): evaluate grace window (`now <= grace_until` inclusive)
+    //    and verify any required resume grant is still active (e.g., not revoked by store restore).
+    let requested_policy = Policy::from_str(&row.requested_policy).map_err(|_| {
+        ApiError::new(
+            ErrorCode::CorruptStore,
+            "Corrupt requested_policy column in timers table.",
+        )
+    })?;
     let allow_late_open_wake = row.allow_late_open_wake != 0;
     let within_grace = now_ms <= row.grace_until_unix_ms;
 
+    let grant_is_active = if requested_policy == Policy::ResumeIfClosed {
+        match &row.resume_grant_id {
+            Some(gid) => {
+                let st: Option<String> = tx
+                    .query_row(
+                        "SELECT state FROM resume_grants WHERE grant_id = ?1",
+                        params![gid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| map_sqlite_err(e, "scheduler check resume_grant state"))?;
+                st.as_deref() == Some("active")
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
     let (effective_policy, downgrade_reason, revoke_grant): (Policy, Option<&'static str>, bool) =
         if within_grace {
-            (requested_policy, None, false)
+            if requested_policy == Policy::ResumeIfClosed && !grant_is_active {
+                (Policy::WakeIfOpen, Some("resume_grant_revoked"), false)
+            } else {
+                (requested_policy, None, false)
+            }
         } else {
             match requested_policy {
                 Policy::InboxOnly => (Policy::InboxOnly, None, false),
@@ -393,7 +461,12 @@ fn settle_single_timer(
         None => TargetScope::Consumer,
         Some(sr) => TargetScope::Session(sr.clone()),
     };
-    let target_kind = TargetKind::from_str(&row.target_kind)?;
+    let target_kind = TargetKind::from_str(&row.target_kind).map_err(|_| {
+        ApiError::new(
+            ErrorCode::CorruptStore,
+            "Corrupt target_kind column in timers table.",
+        )
+    })?;
 
     let mut details: Map<String, Value> = match serde_json::from_str(&row.payload_details_json) {
         Ok(Value::Object(m)) => m,
@@ -713,16 +786,19 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         let now = Utc::now();
-        if let Err(err) = tick_due_timers(paths, now) {
-            if err.retryable {
+        let mut had_skipped_errors = false;
+        match tick_due_timers(paths, now) {
+            Ok(tick) => {
+                had_skipped_errors = !tick.errors.is_empty();
+            }
+            Err(err) if err.retryable => {
                 eprintln!(
                     "agent-wake scheduler retryable error ({}): {}",
                     err.code.as_str(),
                     err.message
                 );
-            } else {
-                return Err(err);
             }
+            Err(err) => return Err(err),
         }
 
         if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -735,7 +811,9 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
         }
 
         let mut wait_ms = poll_ms;
-        if let Ok((Some((next_fire_ms, _)), _)) = next_scheduled_deadline(paths) {
+        if !had_skipped_errors
+            && let Ok((Some((next_fire_ms, _)), _)) = next_scheduled_deadline(paths)
+        {
             let now_ms = Utc::now().timestamp_millis();
             let remaining = (next_fire_ms - now_ms).max(0) as u64;
             wait_ms = wait_ms.min(remaining);
@@ -820,16 +898,6 @@ pub fn start_background(
 
     let deadline = Instant::now() + StdDuration::from_secs(5);
     loop {
-        if paths.is_scheduler_lock_held()? && paths.observe_daemon_phase() == DaemonPhase::Ready {
-            return Ok(SchedulerStartResponse {
-                protocol_version: PROTOCOL_VERSION,
-                ok: true,
-                wake_profile: paths.wake_profile.clone(),
-                started: true,
-                pid,
-                daemon_phase: DaemonPhase::Ready,
-            });
-        }
         if let Ok(Some(exit_status)) = child.try_wait() {
             if paths.is_scheduler_lock_held()? {
                 return Err(ApiError::new(
@@ -848,13 +916,29 @@ pub fn start_background(
                 ),
             ));
         }
+        // Check our own child's PID in daemon-phase.json first so concurrent `scheduler start`
+        // callers never claim success for another winner's PID and don't contend on scheduler.lock
+        // while our child is acquiring it.
+        if read_scheduler_pid(paths) == Some(pid)
+            && paths.is_scheduler_lock_held()?
+            && paths.observe_daemon_phase() == DaemonPhase::Ready
+        {
+            return Ok(SchedulerStartResponse {
+                protocol_version: PROTOCOL_VERSION,
+                ok: true,
+                wake_profile: paths.wake_profile.clone(),
+                started: true,
+                pid,
+                daemon_phase: DaemonPhase::Ready,
+            });
+        }
         if Instant::now() >= deadline {
             return Err(ApiError::new(
                 ErrorCode::ServiceUnavailable,
                 "Timed out waiting for background scheduler to acquire scheduler.lock.",
             ));
         }
-        thread::sleep(StdDuration::from_millis(20));
+        thread::sleep(StdDuration::from_millis(25));
     }
 }
 
@@ -951,8 +1035,13 @@ fn bind_wake_socket(paths: &ProfilePaths) -> Option<std::os::unix::net::UnixData
 #[cfg(unix)]
 fn wait_on_wake_socket(sock: Option<&std::os::unix::net::UnixDatagram>, timeout_ms: u64) {
     use std::os::unix::io::AsRawFd;
+    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
     let Some(sock) = sock else {
-        thread::sleep(StdDuration::from_millis(timeout_ms));
+        // Use poll(NULL, 0, timeout) rather than thread::sleep so SIGTERM/SIGINT interrupts
+        // immediately with EINTR instead of waiting out the full poll interval.
+        unsafe {
+            libc::poll(std::ptr::null_mut(), 0, timeout);
+        }
         return;
     };
     let mut pfd = libc::pollfd {
@@ -960,7 +1049,6 @@ fn wait_on_wake_socket(sock: Option<&std::os::unix::net::UnixDatagram>, timeout_
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
     let ret = unsafe { libc::poll(&mut pfd, 1, timeout) };
     if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
         let mut buf = [0u8; 64];

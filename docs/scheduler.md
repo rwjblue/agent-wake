@@ -9,8 +9,8 @@ Agent Wake executes durable one-shot reminders without keeping an AI agent, mode
 
 ## 1. Deadline Ownership and Single-Scheduler Election
 
-- **One scheduler process per wake profile:** `agent-wake scheduler run` (or `agent-wake scheduler start` for detached local testing) acquires a non-blocking exclusive `flock(2)` on `<profile_dir>/scheduler.lock`.
-- **Contender exclusion:** A second scheduler starting against the same profile fails immediately with typed error `lease_held_by_other`. Holding `scheduler.lock` never blocks direct CLI SQLite transactions (`timers schedule`, `timers list`, `timers show`, `timers cancel`, `events snapshot`, `events inbox`, `events show`, `events ack`).
+- **One resident scheduler loop per wake profile:** `agent-wake scheduler run` (or `agent-wake scheduler start` for detached local testing) acquires an exclusive `flock(2)` on `<profile_dir>/scheduler.lock` (retrying briefly on transient shared read-probe contention).
+- **Contender exclusion:** A second resident scheduler starting against the same profile fails immediately with typed error `lease_held_by_other`. Holding `scheduler.lock` never blocks direct CLI SQLite transactions (`timers schedule`, `timers list`, `timers show`, `timers cancel`, `events snapshot`, `events inbox`, `events show`, `events ack`) or one-shot `agent-wake scheduler tick` sweeps, which all coordinate atomically via SQLite `BEGIN IMMEDIATE`.
 - **Wakeups without polling storms:**
   1. On startup, the scheduler immediately runs a recovery sweep (`tick_due_timers`) for any timers that became due or expired while offline.
   2. Between sweeps, the scheduler binds a private `0o600` Unix datagram socket at `<profile_dir>/scheduler.wake.sock` and sleeps in `poll(2)` until the earlier of `next_fire_at - now` or `poll_interval_ms` (default `1000 ms`, clamped to `50..=60000 ms`).
@@ -39,8 +39,8 @@ Deadlines are evaluated against UTC wall clock (`fire_at <= grace_until <= expir
 | --- | --- | --- | --- |
 | `now < fire_at` | Remains `scheduled` | None | Unchanged |
 | `expires_at IS NOT NULL && now > expires_at` | `scheduled -> expired` | None (`0` deliveries) | Revoked (`timer_expired`) |
-| `fire_at <= now <= grace_until` | `scheduled -> fired` | `effective_policy = requested_policy` | Remains `active` until consumed or expired |
-| `now > grace_until` (and not expired) | `scheduled -> fired` | Downgraded (`notify`, or `inbox_only` if requested `inbox_only`, or `wake_if_open` when `allow_late_open_wake: true`) with `downgrade_reason: "late_beyond_grace"` | Revoked (`late_beyond_grace`) |
+| `fire_at <= now <= grace_until` | `scheduled -> fired` | `effective_policy = requested_policy` (or `wake_if_open` with `downgrade_reason: "resume_grant_revoked"` if a `resume_if_closed` grant was revoked, e.g., after store restore) | Remains `active` until consumed or expired |
+| `now > grace_until` (and not expired) | `scheduled -> fired` | `inbox_only` if requested `inbox_only`; `wake_if_open` if `allow_late_open_wake: true` and requested `wake_if_open`/`resume_if_closed`; otherwise `notify`. Sets `downgrade_reason: "late_beyond_grace"` whenever `effective_policy != requested_policy`. | Revoked (`late_beyond_grace`) |
 
 - **Backward clock jumps before `fire_at`:** the timer waits until wall clock reaches `fire_at`.
 - **Backward clock jumps after `fired` / `canceled` / `expired`:** terminal states never re-fire.
@@ -53,7 +53,8 @@ Deadlines are evaluated against UTC wall clock (`fire_at <= grace_until <= expir
 - **Clean shutdown (`SIGTERM` / `SIGINT` or `agent-wake scheduler stop`):** removes `scheduler.wake.sock`, writes `daemon-phase.json` with `phase: "offline"`, and releases `scheduler.lock`.
 - **Unclean crash (`SIGKILL`):** the OS kernel releases `scheduler.lock` immediately. Read-only `status`, `events snapshot`, and `scheduler status` cross-check `scheduler.lock` against `daemon-phase.json`, reporting `daemon_phase: "offline"` and `lock_held: false` even if `daemon-phase.json` was left behind.
 - **Restart recovery:** the next `agent-wake scheduler run` (or manual `agent-wake scheduler tick`) sweeps any timers that crossed `fire_at` or `expires_at` while down and never duplicates already-fired occurrences.
-- **Backup/restore safety:** restoring a backup rotates `store_incarnation_id` and revokes any active `resume_grants` so restored copies cannot replay stale closed-session resume grants.
+- **Backup/restore safety:** restoring a backup rotates `store_incarnation_id` and revokes any active `resume_grants` so restored copies cannot replay stale closed-session resume grants. Any timer that was still `scheduled` in the restored snapshot will fire in the new incarnation with `resume_if_closed` downgraded to `wake_if_open` (`downgrade_reason: "resume_grant_revoked"`).
+- **Row-level corruption isolation:** if a single `timers` row contains corrupt column data (for example invalid JSON in `payload_details_json`), the scheduler logs and skips that row without mutating it so healthy timers behind it still fire and the resident loop does not crash-loop or spin.
 
 ---
 

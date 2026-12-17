@@ -641,6 +641,10 @@ pub struct TimerListResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timers: Option<Vec<TimerSummary>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_after_fire_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_after_timer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more: Option<bool>,
 }
 

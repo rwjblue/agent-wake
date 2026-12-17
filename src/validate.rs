@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{MAX_SAFE_INT, RESERVED_NAMESPACE_PREFIX, SessionRef};
@@ -302,7 +302,28 @@ pub fn validate_deadline_rfc3339(field: &str, value: &str) -> Result<DateTime<Ut
             ),
         )
     })?;
-    Ok(parsed.with_timezone(&Utc))
+    if parsed.nanosecond() >= 1_000_000_000 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': leap-second ':60' timestamps are not supported.",
+                field,
+                sanitize_for_display(value)
+            ),
+        ));
+    }
+    let utc = parsed.with_timezone(&Utc);
+    if utc.year() < 0 || utc.year() > 9999 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': resolved UTC year must be within RFC 3339 range 0000..=9999.",
+                field,
+                sanitize_for_display(value)
+            ),
+        ));
+    }
+    Ok(DateTime::from_timestamp_millis(utc.timestamp_millis()).unwrap_or(utc))
 }
 
 /// Parses a human-friendly relative duration such as `30s`, `15m`, `4h`, `1d`, or `1h30m`

@@ -394,18 +394,19 @@ fn authority_boundaries_resume_grants_and_session_isolation() {
     );
 
     // Bound caller WITH allow_resume_grants: true via local ProfileConfig can mint a bounded grant
-    // for its own session only.
+    // for its own session only (requires policy_ceiling: wake_if_open).
     let mut cfg = ProfileConfig::default();
     cfg.bound_callers.insert(
         "pi-a-resume".into(),
         BoundCallerConfig {
             consumer_id: "pi:shared-consumer".into(),
             producer_namespace: None,
-            policy_ceiling: Policy::ResumeIfClosed,
+            policy_ceiling: Policy::WakeIfOpen,
             session_ref: Some(sr_a.clone()),
             allow_resume_grants: true,
         },
     );
+    cfg.validate().unwrap();
     let bound_a_resume = CallerContext::from_bound_caller_config(&cfg, "pi-a-resume").unwrap();
     let granted = timers::schedule(
         &paths,
@@ -1336,4 +1337,452 @@ fn cli_e2e_durable_reminder_survives_exit_restart_recovery_and_cancel() {
             assert_eq!(mode, 0o600);
         }
     }
+}
+
+#[test]
+fn review_fixes_codex_idempotency_millisecond_precision_and_year_bounds() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(Some("tester")).unwrap();
+    let t0 = ts("2026-12-15T18:00:00Z");
+
+    // Codex #1: relative timer + absolute expires_at retried after wall clock advances past
+    // (expires_at - delay - grace) must still return duplicate: true with original receipt.
+    let input = ScheduleTimerInput {
+        grace_seconds: 600,
+        expire_spec: ExpireSpec::Absolute("2026-12-15T18:20:00Z".into()),
+        ..sample_timer_input(
+            "codex-rel-abs-exp",
+            "inbox:codex",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 300 },
+            Policy::WakeIfOpen,
+        )
+    };
+    let r1 = timers::schedule(&paths, &op, &input, t0).unwrap();
+    assert!(!r1.duplicate);
+    assert_eq!(r1.fire_at, "2026-12-15T18:05:00Z");
+    assert_eq!(r1.grace_until, "2026-12-15T18:15:00Z");
+    assert_eq!(r1.expires_at.as_deref(), Some("2026-12-15T18:20:00Z"));
+    // Advance 10 minutes so recomputed grace_until would be 18:25 > 18:20 expires_at!
+    let r2 = timers::schedule(&paths, &op, &input, t0 + Duration::minutes(10)).unwrap();
+    assert!(r2.duplicate);
+    assert_eq!(r2.timer_id, r1.timer_id);
+    assert_eq!(r2.fire_at, r1.fire_at);
+    assert_eq!(r2.grace_until, r1.grace_until);
+
+    // Codex #2: fractional millisecond deadlines preserve millisecond precision in storage & output.
+    let frac = ScheduleTimerInput {
+        grace_seconds: 10,
+        expire_spec: ExpireSpec::Absolute("2026-12-15T18:01:30.250Z".into()),
+        ..sample_timer_input(
+            "codex-ms",
+            "inbox:codex-ms",
+            None,
+            ScheduleSpec::Absolute {
+                fire_at: "2026-12-15T18:01:00.750Z".into(),
+            },
+            Policy::InboxOnly,
+        )
+    };
+    let ms_rec = timers::schedule(&paths, &op, &frac, t0).unwrap();
+    assert_eq!(ms_rec.fire_at, "2026-12-15T18:01:00.750Z");
+    assert_eq!(ms_rec.grace_until, "2026-12-15T18:01:10.750Z");
+    assert_eq!(
+        ms_rec.expires_at.as_deref(),
+        Some("2026-12-15T18:01:30.250Z")
+    );
+    // Does not fire at .749Z, fires at .750Z.
+    assert!(
+        scheduler::tick_due_timers(&paths, ts("2026-12-15T18:01:00.749Z"))
+            .unwrap()
+            .fired
+            .is_empty()
+    );
+    assert_eq!(
+        scheduler::tick_due_timers(&paths, ts("2026-12-15T18:01:00.750Z"))
+            .unwrap()
+            .fired
+            .len(),
+        1
+    );
+
+    // Opus #12 + #17: reject RFC 3339 year > 9999 overflow on grace_until and leap-second :60.
+    let y9999 = ScheduleTimerInput {
+        grace_seconds: 900,
+        ..sample_timer_input(
+            "y9999",
+            "inbox:codex",
+            None,
+            ScheduleSpec::Absolute {
+                fire_at: "9999-12-31T23:59:59Z".into(),
+            },
+            Policy::InboxOnly,
+        )
+    };
+    assert_eq!(
+        timers::schedule(&paths, &op, &y9999, t0).unwrap_err().code,
+        ErrorCode::InvalidDeadline
+    );
+    let leap = sample_timer_input(
+        "leap-sec",
+        "inbox:codex",
+        None,
+        ScheduleSpec::Absolute {
+            fire_at: "2026-12-31T23:59:60Z".into(),
+        },
+        Policy::InboxOnly,
+    );
+    assert_eq!(
+        timers::schedule(&paths, &op, &leap, t0).unwrap_err().code,
+        ErrorCode::InvalidDeadline
+    );
+
+    // Opus #20: nested forbidden command field inside details object / array rejected.
+    for raw in [
+        r#"{"protocol_version":1,"op":"timers.schedule","wake_profile":"default","request_id":"nested-1","consumer_id":"inbox:ops","schedule_spec":{"kind":"relative","delay_seconds":60},"policy":"inbox_only","payload":{"kind":"reminder","subject_ref":"s","summary":"hi","details":{"nested":{"command":"ls"}}}}"#,
+        r#"{"protocol_version":1,"op":"timers.schedule","wake_profile":"default","request_id":"nested-2","consumer_id":"inbox:ops","schedule_spec":{"kind":"relative","delay_seconds":60},"policy":"inbox_only","payload":{"kind":"reminder","subject_ref":"s","summary":"hi","details":{"items":[{"script":"echo hi"}]}}}"#,
+    ] {
+        let (resp, ok) = wire::dispatch_cli_direct_bytes(raw.as_bytes(), &paths, &op, t0);
+        assert!(!ok, "expected rejection for {}", raw);
+        assert_eq!(resp["error"]["code"], "invalid_payload");
+    }
+}
+
+#[test]
+fn review_fixes_wire_auto_pin_policy_ceiling_cancel_scoping_and_paging() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(Some("op")).unwrap();
+    let t0 = ts("2026-12-15T18:00:00Z");
+
+    let sr_a = sample_session("sess-a");
+    let sr_b = sample_session("sess-b");
+    let bound_a = CallerContext::bound_direct(
+        "pi:shared",
+        Some(sr_a.clone()),
+        Some("agent-a"),
+        Policy::WakeIfOpen,
+    )
+    .unwrap();
+    let bound_b =
+        CallerContext::bound_direct("pi:shared", Some(sr_b), Some("agent-b"), Policy::WakeIfOpen)
+            .unwrap();
+
+    // Opus #2: wire timers.schedule omitting pinned_session_ref auto-pins for session-bound caller.
+    let raw_auto = r#"{"protocol_version":1,"op":"timers.schedule","wake_profile":"default","request_id":"wire-autopin","consumer_id":"pi:shared","schedule_spec":{"kind":"relative","delay_seconds":60},"policy":"wake_if_open","payload":{"kind":"reminder","subject_ref":"s","summary":"auto-pinned"}}"#;
+    let (resp_auto, ok) =
+        wire::dispatch_cli_direct_bytes(raw_auto.as_bytes(), &paths, &bound_a, t0);
+    assert!(ok, "auto-pin failed: {}", resp_auto);
+    assert_eq!(resp_auto["pinned_session_ref"]["session_id"], "sess-a");
+
+    // Explicit "pinned_session_ref": null opts out to consumer-wide timer.
+    let raw_null = r#"{"protocol_version":1,"op":"timers.schedule","wake_profile":"default","request_id":"wire-consumer-wide","consumer_id":"pi:shared","pinned_session_ref":null,"schedule_spec":{"kind":"relative","delay_seconds":60},"policy":"wake_if_open","payload":{"kind":"reminder","subject_ref":"s","summary":"consumer-wide"}}"#;
+    let (resp_null, ok) =
+        wire::dispatch_cli_direct_bytes(raw_null.as_bytes(), &paths, &bound_a, t0);
+    assert!(ok, "explicit null opt-out failed: {}", resp_null);
+    assert!(resp_null["pinned_session_ref"].is_null());
+    let wide_tid = resp_null["timer_id"].as_str().unwrap().to_string();
+    let inc = resp_null["store_incarnation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Opus #14: another bound session cannot cancel bound_a's consumer-wide timer, nor an
+    // operator-scheduled consumer-wide timer on the same consumer.
+    assert_eq!(
+        timers::cancel(&paths, &bound_b, &inc, &wide_tid, t0 + Duration::seconds(5))
+            .unwrap_err()
+            .code,
+        ErrorCode::ConsumerUnauthorized
+    );
+    let op_wide = timers::schedule(
+        &paths,
+        &op,
+        &sample_timer_input(
+            "op-wide",
+            "pi:shared",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 120 },
+            Policy::Notify,
+        ),
+        t0,
+    )
+    .unwrap();
+    assert_eq!(
+        timers::cancel(
+            &paths,
+            &bound_a,
+            &inc,
+            &op_wide.timer_id,
+            t0 + Duration::seconds(5)
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ConsumerUnauthorized
+    );
+    // bound_a CAN cancel the consumer-wide timer it scheduled itself.
+    timers::cancel(&paths, &bound_a, &inc, &wide_tid, t0 + Duration::seconds(5)).unwrap();
+
+    // Opus #10: allow_resume_grants: true with policy_ceiling < wake_if_open is rejected.
+    let mut bad_cfg = ProfileConfig::default();
+    bad_cfg.bound_callers.insert(
+        "bad-bound".into(),
+        BoundCallerConfig {
+            consumer_id: "pi:shared".into(),
+            producer_namespace: None,
+            policy_ceiling: Policy::InboxOnly,
+            session_ref: Some(sr_a),
+            allow_resume_grants: true,
+        },
+    );
+    assert_eq!(
+        bad_cfg.validate().unwrap_err().code,
+        ErrorCode::InvalidPayload
+    );
+
+    // Opus #9: timers.list keyset pagination across pages.
+    for i in 0..5 {
+        timers::schedule(
+            &paths,
+            &op,
+            &sample_timer_input(
+                &format!("page-{}", i),
+                "inbox:paging",
+                None,
+                ScheduleSpec::Relative {
+                    delay_seconds: 60 + i * 10,
+                },
+                Policy::InboxOnly,
+            ),
+            t0,
+        )
+        .unwrap();
+    }
+    let mut seen = Vec::new();
+    let mut cursor: Option<(String, String)> = None;
+    loop {
+        let (after_fire_at, after_timer_id) = match cursor {
+            Some((ref fa, ref tid)) => (Some(fa.clone()), Some(tid.clone())),
+            None => (None, None),
+        };
+        let q = TimerListQuery {
+            consumer_id: Some("inbox:paging".into()),
+            limit: 2,
+            after_fire_at,
+            after_timer_id,
+            ..Default::default()
+        };
+        let page = timers::list(&paths, &op, &q).unwrap();
+        for item in page.timers.unwrap() {
+            seen.push(item.timer_id);
+        }
+        if page.has_more == Some(true) {
+            cursor = Some((
+                page.next_after_fire_at.unwrap(),
+                page.next_after_timer_id.unwrap(),
+            ));
+        } else {
+            assert!(page.next_after_fire_at.is_none());
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 5);
+}
+
+#[test]
+fn review_fixes_corrupt_row_isolation_restore_downgrade_and_lock_contention() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(Some("op")).unwrap();
+    let t0 = ts("2026-12-15T18:00:00Z");
+
+    // Opus #1: concurrent read-only is_scheduler_lock_held() probes must not cause
+    // try_acquire_scheduler_lock() to return None.
+    paths.ensure_private_dirs().unwrap();
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut probers = Vec::new();
+    for _ in 0..4 {
+        let p = paths.clone();
+        let sf = Arc::clone(&stop_flag);
+        probers.push(thread::spawn(move || {
+            while !sf.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = p.is_scheduler_lock_held();
+            }
+        }));
+    }
+    for _ in 0..10 {
+        let guard = paths
+            .try_acquire_scheduler_lock()
+            .unwrap()
+            .expect("exclusive lock must not lose to transient shared read probes");
+        drop(guard);
+    }
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    for h in probers {
+        h.join().unwrap();
+    }
+
+    // Opus #3: single corrupt timers row is isolated in TickResult.errors while healthy timer
+    // behind it still fires cleanly.
+    let bad_row = timers::schedule(
+        &paths,
+        &op,
+        &sample_timer_input(
+            "bad-row",
+            "inbox:iso",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 10 },
+            Policy::InboxOnly,
+        ),
+        t0,
+    )
+    .unwrap();
+    let good_row = timers::schedule(
+        &paths,
+        &op,
+        &sample_timer_input(
+            "good-row",
+            "inbox:iso",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 20 },
+            Policy::InboxOnly,
+        ),
+        t0,
+    )
+    .unwrap();
+    {
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.execute(
+            "UPDATE timers SET payload_details_json = '[1, 2]' WHERE timer_id = ?1",
+            rusqlite::params![bad_row.timer_id],
+        )
+        .unwrap();
+    }
+    let tick = scheduler::tick_due_timers(&paths, t0 + Duration::seconds(30)).unwrap();
+    assert_eq!(tick.fired.len(), 1);
+    assert_eq!(tick.fired[0].timer_id, good_row.timer_id);
+    assert_eq!(tick.errors.len(), 1);
+    assert_eq!(tick.errors[0].timer_id, bad_row.timer_id);
+
+    // Opus #8: firing a restored timer whose grant was revoked downgrades to wake_if_open with
+    // downgrade_reason: "resume_grant_revoked".
+    let tmp_res = TempDir::new().unwrap();
+    let paths_res = ProfilePaths::resolve(Some(tmp_res.path()), "restore-test").unwrap();
+    let t_res = timers::schedule(
+        &paths_res,
+        &op,
+        &sample_timer_input(
+            "restore-resume",
+            "pi:res",
+            Some(sample_session("sess-r")),
+            ScheduleSpec::Relative { delay_seconds: 60 },
+            Policy::ResumeIfClosed,
+        ),
+        t0,
+    )
+    .unwrap();
+    let bkp = tmp_res.path().join("bkp.sqlite");
+    store::backup_store(&paths_res, &bkp).unwrap();
+    store::restore_store(&paths_res, &bkp).unwrap();
+    let tick_res = scheduler::tick_due_timers(&paths_res, t0 + Duration::seconds(60)).unwrap();
+    assert_eq!(tick_res.fired.len(), 1);
+    assert_eq!(tick_res.fired[0].timer_id, t_res.timer_id);
+    assert_eq!(tick_res.fired[0].effective_policy, Policy::WakeIfOpen);
+    assert_eq!(
+        tick_res.fired[0].downgrade_reason.as_deref(),
+        Some("resume_grant_revoked")
+    );
+}
+
+#[test]
+fn review_fixes_long_state_dir_sigterm_and_concurrent_scheduler_start() {
+    // Opus #4: state dir path > 110 bytes (exceeding SUN_LEN so wake.sock cannot bind) must still
+    // shut down promptly on SIGTERM instead of blocking for poll_interval_ms.
+    let tmp = TempDir::new().unwrap();
+    let deep = tmp
+        .path()
+        .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        .join("cccccccccccccccccccccccccccc")
+        .join("dddddddddddddddddddddddddddd");
+    fs::create_dir_all(&deep).unwrap();
+    let (ok, started) = run_cli_json(
+        &deep,
+        "longpath",
+        &["scheduler", "start", "--poll-interval-ms", "20000"],
+    );
+    assert!(ok, "start on long path failed: {}", started);
+    let t_stop = Instant::now();
+    let (ok_stop, stopped) = run_cli_json(&deep, "longpath", &["scheduler", "stop"]);
+    assert!(ok_stop, "stop on long path failed: {}", stopped);
+    assert!(
+        t_stop.elapsed() < StdDuration::from_secs(3),
+        "SIGTERM should interrupt fallback sleep promptly, took {:?}",
+        t_stop.elapsed()
+    );
+
+    // Opus #6: two concurrent `scheduler start` calls produce exactly 1 success and 1 failure.
+    let tmp_start = TempDir::new().unwrap();
+    let sd = tmp_start.path().to_path_buf();
+    let barrier = Arc::new(Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let p = sd.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            run_cli_json(&p, "race-start", &["scheduler", "start"])
+        }));
+    }
+    let r1 = handles.remove(0).join().unwrap();
+    let r2 = handles.remove(0).join().unwrap();
+    let successes = [r1.0, r2.0].into_iter().filter(|&ok| ok).count();
+    assert_eq!(
+        successes, 1,
+        "expected exactly 1 winner, got r1={:?}, r2={:?}",
+        r1, r2
+    );
+    let loser = if r1.0 { r2.1 } else { r1.1 };
+    assert_eq!(loser["error"]["code"], "lease_held_by_other");
+    let (ok_stop, _) = run_cli_json(&sd, "race-start", &["scheduler", "stop"]);
+    assert!(ok_stop);
+
+    // Opus #18: mismatched timers.cancel on a v1 store fails with store_identity_mismatch without
+    // migrating user_version to 2.
+    let tmp_v1 = TempDir::new().unwrap();
+    let paths_v1 = ProfilePaths::resolve(Some(tmp_v1.path()), "v1only").unwrap();
+    paths_v1.ensure_private_dirs().unwrap();
+    {
+        let conn = Connection::open(&paths_v1.db_path).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE store_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    schema_version INTEGER NOT NULL,
+    store_incarnation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    dedupe_retained_since TEXT NOT NULL
+);
+INSERT INTO store_meta VALUES (1, 1, 'store_v1_untouched', '2026-12-15T18:00:00Z', '2026-11-15T18:00:00Z');
+PRAGMA user_version = 1;
+"#,
+        )
+        .unwrap();
+    }
+    let op = CallerContext::local_operator(Some("op")).unwrap();
+    let err = timers::cancel(
+        &paths_v1,
+        &op,
+        "store_wrong",
+        "tmr_nonexistent",
+        ts("2026-12-15T18:01:00Z"),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StoreIdentityMismatch);
+    let conn = Connection::open(&paths_v1.db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 1, "mismatched cancel must not migrate v1 store to v2");
 }

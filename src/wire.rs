@@ -233,7 +233,7 @@ fn dispatch_inner(
             to_value(resp)
         }
         "timers.schedule" => {
-            let input = parse_schedule_timer_input(obj)?;
+            let input = parse_schedule_timer_input(obj, caller)?;
             let resp = timers::schedule(paths, caller, &input, now)?;
             to_value(resp)
         }
@@ -247,6 +247,8 @@ fn dispatch_inner(
                     "consumer_id",
                     "state",
                     "include_settled",
+                    "after_fire_at",
+                    "after_timer_id",
                     "limit",
                 ],
             )?;
@@ -256,6 +258,8 @@ fn dispatch_inner(
                 None => None,
             };
             let include_settled = optional_bool(obj, "include_settled")?.unwrap_or(false);
+            let after_fire_at = optional_str(obj, "after_fire_at")?.map(str::to_string);
+            let after_timer_id = optional_str(obj, "after_timer_id")?.map(str::to_string);
             let limit = match optional_u64(obj, "limit")? {
                 Some(n) => {
                     if n == 0 || n > MAX_TIMER_LIST_LIMIT as u64 {
@@ -275,6 +279,8 @@ fn dispatch_inner(
                 consumer_id,
                 state,
                 include_settled,
+                after_fire_at,
+                after_timer_id,
                 limit,
             };
             let resp = timers::list(paths, caller, &query)?;
@@ -326,7 +332,10 @@ fn dispatch_inner(
     }
 }
 
-pub fn parse_schedule_timer_input(obj: &Map<String, Value>) -> Result<ScheduleTimerInput> {
+pub fn parse_schedule_timer_input(
+    obj: &Map<String, Value>,
+    caller: &CallerContext,
+) -> Result<ScheduleTimerInput> {
     reject_forbidden_command_fields(obj)?;
     reject_unknown_fields(
         obj,
@@ -349,7 +358,19 @@ pub fn parse_schedule_timer_input(obj: &Map<String, Value>) -> Result<ScheduleTi
 
     let request_id = require_str(obj, "request_id")?.to_string();
     let consumer_id = require_str(obj, "consumer_id")?.to_string();
-    let pinned_session_ref = parse_optional_session_ref_val(obj.get("pinned_session_ref"))?;
+    // Session-bound callers default to pinning their own session_ref when `pinned_session_ref`
+    // is omitted (matching CLI behavior and docs/protocol.md §2.3 & §6.3); passing explicit
+    // `"pinned_session_ref": null` opts out to a consumer-wide timer.
+    let pinned_session_ref = match obj.get("pinned_session_ref") {
+        None => match caller {
+            CallerContext::BoundAgent {
+                session_ref: Some(sr),
+                ..
+            } => Some(sr.clone()),
+            _ => None,
+        },
+        Some(v) => parse_optional_session_ref_val(Some(v))?,
+    };
 
     let spec_obj = obj
         .get("schedule_spec")
@@ -511,18 +532,32 @@ pub fn parse_optional_session_ref_val(val: Option<&Value>) -> Result<Option<Sess
 }
 
 pub fn reject_forbidden_command_fields(obj: &Map<String, Value>) -> Result<()> {
-    for &field in FORBIDDEN_COMMAND_FIELDS {
-        if obj.contains_key(field) {
+    for (key, value) in obj {
+        if FORBIDDEN_COMMAND_FIELDS.contains(&key.as_str()) {
             return Err(ApiError::new(
                 ErrorCode::InvalidPayload,
                 format!(
                     "Field '{}' is forbidden: timers never store or execute shell commands.",
-                    field
+                    key
                 ),
             ));
         }
+        reject_forbidden_command_fields_in_value(value)?;
     }
     Ok(())
+}
+
+fn reject_forbidden_command_fields_in_value(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(map) => reject_forbidden_command_fields(map),
+        Value::Array(items) => {
+            for item in items {
+                reject_forbidden_command_fields_in_value(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn optional_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {

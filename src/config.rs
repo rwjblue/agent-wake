@@ -163,6 +163,16 @@ impl ProfileConfig {
                     ),
                 ));
             }
+            if b.allow_resume_grants && b.policy_ceiling < Policy::WakeIfOpen {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Bound caller '{}' cannot enable allow_resume_grants with policy_ceiling '{}' below 'wake_if_open'.",
+                        sanitize_for_display(name),
+                        b.policy_ceiling
+                    ),
+                ));
+            }
             if let Some(sr) = &b.session_ref {
                 validate_session_ref(sr)?;
             }
@@ -550,6 +560,15 @@ impl CallerContext {
                         return Err(ApiError::new(
                             ErrorCode::ResumeUnauthorized,
                             "Bound caller is not authorized to schedule 'resume_if_closed' timers without explicit operator enablement in local config.",
+                        ));
+                    }
+                    if *policy_ceiling < Policy::WakeIfOpen {
+                        return Err(ApiError::new(
+                            ErrorCode::PolicyCeilingExceeded,
+                            format!(
+                                "Bound caller policy_ceiling '{}' is below 'wake_if_open' and cannot mint 'resume_if_closed' timer grants.",
+                                policy_ceiling
+                            ),
                         ));
                     }
                     if pinned_session_ref.is_none() {

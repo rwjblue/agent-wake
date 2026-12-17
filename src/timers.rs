@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::{Map, Value};
 use std::str::FromStr;
@@ -14,9 +14,9 @@ use crate::model::{
 };
 use crate::paths::{ProfilePaths, ReadLockState, path_exists_checked};
 use crate::store::{
-    ensure_writable_v2_store, format_utc_rfc3339, generate_prefixed_id, map_sqlite_err,
-    migrate_existing_v1_to_v2_if_needed, open_existing_rw_checked, open_readonly_checked,
-    tighten_db_sidecar_perms,
+    ensure_writable_v2_store, format_utc_rfc3339, format_utc_rfc3339_ms, generate_prefixed_id,
+    map_sqlite_err, migrate_existing_v1_to_v2_if_needed, open_existing_rw_checked,
+    open_readonly_checked, tighten_db_sidecar_perms, truncate_to_millis,
 };
 use crate::validate::{
     sanitize_for_display, validate_consumer_id, validate_deadline_rfc3339, validate_kind,
@@ -114,12 +114,41 @@ fn checked_add_seconds(base: DateTime<Utc>, seconds: i64, field: &str) -> Result
             format!("Field '{}' overflows timestamp range.", field),
         )
     })?;
-    base.checked_add_signed(delta).ok_or_else(|| {
+    let resolved = base.checked_add_signed(delta).ok_or_else(|| {
         ApiError::new(
             ErrorCode::InvalidDeadline,
             format!("Field '{}' overflows UTC timestamp bounds.", field),
         )
-    })
+    })?;
+    if resolved.year() < 0 || resolved.year() > 9999 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Field '{}' resolves outside RFC 3339 year bounds (0000..=9999).",
+                field
+            ),
+        ));
+    }
+    Ok(truncate_to_millis(resolved))
+}
+
+fn validate_offset_bounds(seconds: i64, field: &str) -> Result<()> {
+    if seconds < 0 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!("Field '{}' must be >= 0 seconds (got {}).", field, seconds),
+        ));
+    }
+    if seconds > MAX_OFFSET_SECONDS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Field '{}' ({} seconds) exceeds maximum supported range.",
+                field, seconds
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Schedules a durable one-shot timer pinned to `(consumer_id, pinned_session_ref)` at creation.
@@ -141,50 +170,36 @@ pub fn schedule(
     validate_subject_ref(&input.payload.subject_ref)?;
     validate_summary(&input.payload.summary)?;
 
-    if input.grace_seconds < 0 || input.grace_seconds > MAX_OFFSET_SECONDS {
-        return Err(ApiError::new(
-            ErrorCode::InvalidDeadline,
-            format!(
-                "Invalid grace_seconds {}: must be between 0 and {}.",
-                input.grace_seconds, MAX_OFFSET_SECONDS
-            ),
-        ));
-    }
+    validate_offset_bounds(input.grace_seconds, "grace_seconds")?;
 
-    let (fire_at_utc, is_absolute) = match &input.schedule_spec {
-        ScheduleSpec::Relative { delay_seconds } => (
-            checked_add_seconds(now, *delay_seconds, "delay_seconds")?,
-            false,
-        ),
-        ScheduleSpec::Absolute { fire_at } => {
-            (validate_deadline_rfc3339("fire_at", fire_at)?, true)
+    // Validate clock-independent syntax and range bounds before lookup; clock-dependent resolution
+    // and expiry ordering run after the existing-request lookup so identical retries of committed
+    // relative timers with an absolute expires_at stay idempotent after wall clock advances.
+    let parsed_abs_fire_at = match &input.schedule_spec {
+        ScheduleSpec::Relative { delay_seconds } => {
+            validate_offset_bounds(*delay_seconds, "delay_seconds")?;
+            None
         }
+        ScheduleSpec::Absolute { fire_at } => Some(validate_deadline_rfc3339("fire_at", fire_at)?),
     };
 
-    let grace_until_utc = checked_add_seconds(fire_at_utc, input.grace_seconds, "grace_seconds")?;
-
-    let expires_at_utc = match &input.expire_spec {
+    let parsed_abs_expires_at = match &input.expire_spec {
         ExpireSpec::None => None,
         ExpireSpec::Absolute(ts) => Some(validate_deadline_rfc3339("expires_at", ts)?),
-        ExpireSpec::RelativeSeconds(secs) => Some(checked_add_seconds(
-            fire_at_utc,
-            *secs,
-            "expire_after_seconds",
-        )?),
+        ExpireSpec::RelativeSeconds(secs) => {
+            validate_offset_bounds(*secs, "expire_after_seconds")?;
+            if *secs < input.grace_seconds {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidDeadline,
+                    format!(
+                        "Invalid deadline ordering: expire_after_seconds ({}) must be >= grace_seconds ({}).",
+                        secs, input.grace_seconds
+                    ),
+                ));
+            }
+            None
+        }
     };
-
-    if let Some(exp) = expires_at_utc
-        && exp < grace_until_utc
-    {
-        return Err(ApiError::new(
-            ErrorCode::InvalidDeadline,
-            format!(
-                "Invalid deadline ordering: expires_at ({}) must be >= grace_until ({}).",
-                format_utc_rfc3339(exp),
-                format_utc_rfc3339(grace_until_utc),
-            ),
-        ));
-    }
 
     let (caller_principal, mint_resume_grant) = caller.authorize_timer_schedule(
         &input.consumer_id,
@@ -325,15 +340,54 @@ pub fn schedule(
         }
     }
 
-    // Reject past absolute deadlines only for new schedules (retries of previously committed
-    // timers are handled above so retries arriving after fire_at remain idempotent).
-    if is_absolute && fire_at_utc < now {
+    // Resolve clock-dependent deadlines and validate ordering only for new schedules (retries of
+    // previously committed timers are handled above so retries arriving after fire_at or after
+    // relative grace_until would overtake an absolute expires_at remain idempotent).
+    let now_ms_dt = truncate_to_millis(now);
+    let (fire_at_utc, is_absolute) = match (&input.schedule_spec, parsed_abs_fire_at) {
+        (ScheduleSpec::Relative { delay_seconds }, _) => (
+            checked_add_seconds(now_ms_dt, *delay_seconds, "delay_seconds")?,
+            false,
+        ),
+        (ScheduleSpec::Absolute { .. }, Some(dt)) => (dt, true),
+        (ScheduleSpec::Absolute { fire_at }, None) => {
+            (validate_deadline_rfc3339("fire_at", fire_at)?, true)
+        }
+    };
+
+    if is_absolute && fire_at_utc < now_ms_dt {
         return Err(ApiError::new(
             ErrorCode::InvalidDeadline,
             format!(
                 "Absolute deadline fire_at ({}) is in the past relative to current time ({}).",
-                format_utc_rfc3339(fire_at_utc),
-                format_utc_rfc3339(now),
+                format_utc_rfc3339_ms(fire_at_utc),
+                format_utc_rfc3339_ms(now_ms_dt),
+            ),
+        ));
+    }
+
+    let grace_until_utc = checked_add_seconds(fire_at_utc, input.grace_seconds, "grace_seconds")?;
+
+    let expires_at_utc = match (&input.expire_spec, parsed_abs_expires_at) {
+        (ExpireSpec::None, _) => None,
+        (ExpireSpec::Absolute(_), Some(dt)) => Some(dt),
+        (ExpireSpec::Absolute(ts), None) => Some(validate_deadline_rfc3339("expires_at", ts)?),
+        (ExpireSpec::RelativeSeconds(secs), _) => Some(checked_add_seconds(
+            fire_at_utc,
+            *secs,
+            "expire_after_seconds",
+        )?),
+    };
+
+    if let Some(exp) = expires_at_utc
+        && exp < grace_until_utc
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid deadline ordering: expires_at ({}) must be >= grace_until ({}).",
+                format_utc_rfc3339_ms(exp),
+                format_utc_rfc3339_ms(grace_until_utc),
             ),
         ));
     }
@@ -357,14 +411,14 @@ pub fn schedule(
             ),
         };
 
-    let fire_at_str = format_utc_rfc3339(fire_at_utc);
+    let fire_at_str = format_utc_rfc3339_ms(fire_at_utc);
     let fire_at_unix_ms = fire_at_utc.timestamp_millis();
-    let grace_until_str = format_utc_rfc3339(grace_until_utc);
+    let grace_until_str = format_utc_rfc3339_ms(grace_until_utc);
     let grace_until_unix_ms = grace_until_utc.timestamp_millis();
-    let expires_at_str = expires_at_utc.map(format_utc_rfc3339);
+    let expires_at_str = expires_at_utc.map(format_utc_rfc3339_ms);
     let expires_at_unix_ms = expires_at_utc.map(|t| t.timestamp_millis());
     let created_at_str = format_utc_rfc3339(now);
-    let created_at_unix_ms = now.timestamp_millis();
+    let created_at_unix_ms = now_ms_dt.timestamp_millis();
 
     tx.execute(
         "INSERT INTO timers (
@@ -479,6 +533,8 @@ pub struct TimerListQuery {
     pub consumer_id: Option<String>,
     pub state: Option<TimerState>,
     pub include_settled: bool,
+    pub after_fire_at: Option<String>,
+    pub after_timer_id: Option<String>,
     pub limit: usize,
 }
 
@@ -488,12 +544,15 @@ impl Default for TimerListQuery {
             consumer_id: None,
             state: None,
             include_settled: false,
+            after_fire_at: None,
+            after_timer_id: None,
             limit: DEFAULT_TIMER_LIST_LIMIT,
         }
     }
 }
 
-/// Read-only listing of timers ordered by earliest `fire_at` first.
+/// Read-only listing of timers ordered by earliest `fire_at` then `timer_id`, supporting
+/// keyset pagination via `(after_fire_at, after_timer_id)`.
 /// Never creates files, initializes or migrates a store, or spawns a daemon.
 pub fn list(
     paths: &ProfilePaths,
@@ -509,6 +568,20 @@ pub fn list(
             format!("limit must be between 1 and {}.", MAX_TIMER_LIST_LIMIT),
         ));
     }
+    let after_cursor: Option<(i64, String)> = match (&query.after_fire_at, &query.after_timer_id) {
+        (None, None) => None,
+        (Some(ts), Some(tid)) => {
+            let dt = validate_deadline_rfc3339("after_fire_at", ts)?;
+            validate_timer_id(tid)?;
+            Some((dt.timestamp_millis(), tid.clone()))
+        }
+        _ => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                "after_fire_at and after_timer_id must either both be provided or both be omitted.",
+            ));
+        }
+    };
     let scope = caller.authorize_timer_read(query.consumer_id.as_deref())?;
 
     let _read_guard = match paths.try_acquire_read_migrate_lock()? {
@@ -521,6 +594,8 @@ pub fn list(
                 retry_after_ms: Some(UPDATING_RETRY_AFTER_MS),
                 store_incarnation_id: None,
                 timers: None,
+                next_after_fire_at: None,
+                next_after_timer_id: None,
                 has_more: None,
             });
         }
@@ -537,6 +612,8 @@ pub fn list(
             retry_after_ms: None,
             store_incarnation_id: Some(None),
             timers: Some(Vec::new()),
+            next_after_fire_at: None,
+            next_after_timer_id: None,
             has_more: Some(false),
         });
     }
@@ -551,6 +628,8 @@ pub fn list(
             retry_after_ms: None,
             store_incarnation_id: Some(Some(meta.store_incarnation_id)),
             timers: Some(Vec::new()),
+            next_after_fire_at: None,
+            next_after_timer_id: None,
             has_more: Some(false),
         });
     }
@@ -583,6 +662,12 @@ pub fn list(
     } else if !query.include_settled {
         clauses.push("state = 'scheduled'".to_string());
     }
+    if let Some((after_ms, after_tid)) = after_cursor {
+        clauses.push("(fire_at_unix_ms > ? OR (fire_at_unix_ms = ? AND timer_id > ?))".to_string());
+        param_values.push(rusqlite::types::Value::Integer(after_ms));
+        param_values.push(rusqlite::types::Value::Integer(after_ms));
+        param_values.push(rusqlite::types::Value::Text(after_tid));
+    }
 
     let where_sql = if clauses.is_empty() {
         String::new()
@@ -600,7 +685,7 @@ pub fn list(
                 payload_kind, payload_subject_ref, payload_summary, \
                 created_at, settled_at, delivery_id, downgrade_reason \
          FROM timers{} \
-         ORDER BY fire_at_unix_ms ASC, created_at_unix_ms ASC, timer_id ASC \
+         ORDER BY fire_at_unix_ms ASC, timer_id ASC \
          LIMIT ?",
         where_sql
     );
@@ -624,6 +709,15 @@ pub fn list(
         timers.truncate(query.limit);
     }
 
+    let (next_after_fire_at, next_after_timer_id) = if has_more {
+        match timers.last() {
+            Some(last) => (Some(last.fire_at.clone()), Some(last.timer_id.clone())),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     Ok(TimerListResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: true,
@@ -632,6 +726,8 @@ pub fn list(
         retry_after_ms: None,
         store_incarnation_id: Some(Some(meta.store_incarnation_id)),
         timers: Some(timers),
+        next_after_fire_at,
+        next_after_timer_id,
         has_more: Some(has_more),
     })
 }
@@ -763,6 +859,33 @@ pub fn cancel(
         })));
     }
 
+    // Verify store_incarnation_id read-only before running any v1->v2 migration so a mismatched
+    // cancel never mutates a v1 store on disk.
+    {
+        let _shared = paths.acquire_shared_migrate_lock()?;
+        let (_ro_conn, ro_meta) = open_readonly_checked(&paths.db_path, false)?;
+        if ro_meta.store_incarnation_id != expected_store_incarnation_id {
+            return Err(ApiError::new(
+                ErrorCode::StoreIdentityMismatch,
+                format!(
+                    "Expected store incarnation '{}' does not match active store '{}'. Re-snapshot and rebaseline before mutating.",
+                    sanitize_for_display(expected_store_incarnation_id),
+                    sanitize_for_display(&ro_meta.store_incarnation_id),
+                ),
+            )
+            .with_details(serde_json::json!({
+                "expected_store_incarnation_id": expected_store_incarnation_id,
+                "actual_store_incarnation_id": ro_meta.store_incarnation_id,
+            })));
+        }
+        if ro_meta.schema_version < 2 {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!("Timer '{}' not found.", sanitize_for_display(timer_id)),
+            ));
+        }
+    }
+
     migrate_existing_v1_to_v2_if_needed(paths)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
@@ -796,6 +919,7 @@ pub fn cancel(
 
     struct CancelRow {
         occurrence_id: String,
+        caller_principal: String,
         consumer_id: String,
         target_kind: String,
         pinned_harness: Option<String>,
@@ -809,22 +933,24 @@ pub fn cancel(
 
     let row_opt: Option<CancelRow> = tx
         .query_row(
-            "SELECT occurrence_id, consumer_id, target_kind, pinned_harness, pinned_host_profile, \
-                    pinned_session_id, resume_grant_id, state, settled_at, delivery_id \
+            "SELECT occurrence_id, caller_principal, consumer_id, target_kind, pinned_harness, \
+                    pinned_host_profile, pinned_session_id, resume_grant_id, state, settled_at, \
+                    delivery_id \
              FROM timers WHERE timer_id = ?1",
             params![timer_id],
             |r| {
                 Ok(CancelRow {
                     occurrence_id: r.get(0)?,
-                    consumer_id: r.get(1)?,
-                    target_kind: r.get(2)?,
-                    pinned_harness: r.get(3)?,
-                    pinned_host_profile: r.get(4)?,
-                    pinned_session_id: r.get(5)?,
-                    resume_grant_id: r.get(6)?,
-                    state: r.get(7)?,
-                    settled_at: r.get(8)?,
-                    delivery_id: r.get(9)?,
+                    caller_principal: r.get(1)?,
+                    consumer_id: r.get(2)?,
+                    target_kind: r.get(3)?,
+                    pinned_harness: r.get(4)?,
+                    pinned_host_profile: r.get(5)?,
+                    pinned_session_id: r.get(6)?,
+                    resume_grant_id: r.get(7)?,
+                    state: r.get(8)?,
+                    settled_at: r.get(9)?,
+                    delivery_id: r.get(10)?,
                 })
             },
         )
@@ -850,6 +976,21 @@ pub fn cancel(
         return Err(ApiError::new(
             ErrorCode::NotFound,
             format!("Timer '{}' not found.", sanitize_for_display(timer_id)),
+        ));
+    }
+
+    // Bound callers may cancel their own pinned-session timers or consumer-wide timers they
+    // themselves scheduled, but cannot cancel consumer-wide timers created by another principal.
+    if matches!(caller, CallerContext::BoundAgent { .. })
+        && target_kind == TargetKind::Consumer
+        && row.caller_principal != caller.caller_principal()
+    {
+        return Err(ApiError::new(
+            ErrorCode::ConsumerUnauthorized,
+            format!(
+                "Bound caller cannot cancel consumer-wide timer '{}' scheduled by another principal.",
+                sanitize_for_display(timer_id)
+            ),
         ));
     }
 

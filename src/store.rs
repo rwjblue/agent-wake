@@ -219,6 +219,23 @@ pub fn format_utc_rfc3339(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+/// Truncates a UTC timestamp to millisecond precision so stored `*_unix_ms` integer columns and
+/// serialized RFC 3339 deadline strings represent the exact same instant.
+pub fn truncate_to_millis(ts: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ts.timestamp_millis()).unwrap_or(ts)
+}
+
+/// Formats a UTC deadline timestamp preserving millisecond precision whenever sub-second millis are
+/// non-zero, and whole-second `Z` format when `subsec_millis == 0`.
+pub fn format_utc_rfc3339_ms(ts: DateTime<Utc>) -> String {
+    let truncated = truncate_to_millis(ts);
+    if truncated.timestamp_subsec_millis() == 0 {
+        truncated.to_rfc3339_opts(SecondsFormat::Secs, true)
+    } else {
+        truncated.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+}
+
 pub(crate) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 12];
     getrandom::getrandom(&mut bytes).map_err(|e| {

@@ -368,16 +368,20 @@ pub struct TimerScheduleArgs {
     pub policy: Option<CliPolicy>,
 
     /// Optional pinned saved-session harness (requires --host-profile and --session-id).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "consumer_wide")]
     pub harness: Option<String>,
 
     /// Optional pinned saved-session host_profile (requires --harness and --session-id).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "consumer_wide")]
     pub host_profile: Option<String>,
 
     /// Optional pinned saved-session session_id (requires --harness and --host-profile).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "consumer_wide")]
     pub session_id: Option<String>,
+
+    /// Explicitly opt out of auto-pinning for a session-bound caller (sets pinned_session_ref: null).
+    #[arg(long)]
+    pub consumer_wide: bool,
 
     /// Event kind matching ^[a-z0-9._:-]{1,64}$ (default: reminder on CLI flags).
     #[arg(long)]
@@ -413,6 +417,14 @@ pub struct TimerListArgs {
     /// Include settled timers (fired, canceled, expired) when --state is omitted.
     #[arg(long, visible_alias = "all")]
     pub include_settled: bool,
+
+    /// Keyset pagination cursor timestamp from previous response's next_after_fire_at (requires --after-timer-id).
+    #[arg(long, requires = "after_timer_id")]
+    pub after_fire_at: Option<String>,
+
+    /// Keyset pagination cursor timer_id from previous response's next_after_timer_id (requires --after-fire-at).
+    #[arg(long, requires = "after_fire_at")]
+    pub after_timer_id: Option<String>,
 
     /// Maximum reminders to return (1..=100, default: 20).
     #[arg(long, default_value_t = DEFAULT_TIMER_LIST_LIMIT)]
@@ -912,9 +924,10 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 let resp = timers::schedule(&paths, &caller, &input, now)?;
                 let json = serde_json::to_value(&resp).map_err(ser_err)?;
                 let mut human = format!(
-                    "Scheduled reminder {} (occurrence: {})\n  store_incarnation_id: {}\n  consumer_id: {}\n  policy: {}\n  fire_at: {}\n  grace_until: {} ({}s)\n  expires_at: {}\n  state: {}\n  duplicate: {}\n",
+                    "Scheduled reminder {} (occurrence: {}, request_id: {})\n  store_incarnation_id: {}\n  consumer_id: {}\n  policy: {}\n  fire_at: {}\n  grace_until: {} ({}s)\n  expires_at: {}\n  state: {}\n  duplicate: {}\n",
                     resp.timer_id,
                     resp.occurrence_id,
+                    sanitize_for_display(&input.request_id),
                     resp.store_incarnation_id,
                     sanitize_for_display(&resp.consumer_id),
                     resp.requested_policy,
@@ -943,6 +956,8 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     consumer_id: args.consumer.clone(),
                     state: args.state.map(Into::into),
                     include_settled: args.include_settled,
+                    after_fire_at: args.after_fire_at.clone(),
+                    after_timer_id: args.after_timer_id.clone(),
                     limit: args.limit,
                 };
                 let resp = timers::list(&paths, &caller, &query)?;
@@ -1708,7 +1723,7 @@ fn build_timer_schedule_input(
                 ));
             }
         }
-        return wire::parse_schedule_timer_input(obj);
+        return wire::parse_schedule_timer_input(obj, caller);
     }
 
     let bound_defaults = match caller {
@@ -1735,9 +1750,13 @@ fn build_timer_schedule_input(
 
     let explicit_session_ref =
         parse_optional_session_ref(args.harness, args.host_profile, args.session_id)?;
-    let pinned_session_ref = match explicit_session_ref {
-        Some(sr) => Some(sr),
-        None => bound_defaults.and_then(|(_, sr)| sr),
+    let pinned_session_ref = if args.consumer_wide {
+        None
+    } else {
+        match explicit_session_ref {
+            Some(sr) => Some(sr),
+            None => bound_defaults.and_then(|(_, sr)| sr),
+        }
     };
 
     let schedule_spec = if let Some(dur) = args.in_duration {
