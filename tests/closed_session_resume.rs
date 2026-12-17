@@ -1640,6 +1640,39 @@ fn resume_claim_enforces_bound_adapter_allowed_consumers() {
         allowed_consumers: Some(vec!["scoped:alpha".to_string()]),
         session_ref: None,
     };
+
+    // Consumer-scoped adapter for scoped:beta must not overwrite scoped:alpha's existing registration
+    // by passing consumer_id = scoped:beta with scoped:alpha's session_ref.
+    let hijack_file = dir.path().join("hijack.jsonl");
+    fs::write(&hijack_file, "{}\n").unwrap();
+    let reg_err = resume_register(
+        &paths,
+        &unauthorized_adapter,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "scoped:beta".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: hijack_file.to_str().unwrap().to_string(),
+            exclusion_key: "scoped:hijack:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            archived: true,
+        },
+        now,
+    )
+    .expect_err("adapter restricted to scoped:beta must not overwrite scoped:alpha's registration");
+    assert_eq!(reg_err.code, ErrorCode::ConsumerUnauthorized);
+
+    let listed = agent_wake::resume::resume_list(&paths, &op, None, Some("scoped")).unwrap();
+    assert_eq!(listed.registrations.len(), 1);
+    assert_eq!(listed.registrations[0].consumer_id, "scoped:alpha");
+    assert_eq!(
+        listed.registrations[0].session_path,
+        sfile.to_str().unwrap()
+    );
+    assert_eq!(listed.registrations[0].exclusion_key, "scoped:alpha:key");
+    assert!(!listed.registrations[0].archived);
+
     let claimed = resume_claim(
         &paths,
         &authorized_adapter,

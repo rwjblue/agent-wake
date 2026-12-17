@@ -155,6 +155,11 @@ pub fn resume_register(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "resume.register begin immediate"))?;
 
+    let existing = load_registration_tx(&tx, &req.session_ref)?;
+    if let Some(reg) = &existing {
+        caller.authorize_resume_register(&reg.session_ref, &reg.consumer_id)?;
+    }
+
     // D5 invariant: never mix incompatible exclusion mechanisms on the same writable history.
     let conflicting_mech: Option<String> = tx
         .query_row(
@@ -185,7 +190,6 @@ pub fn resume_register(
         ));
     }
 
-    let existing = load_registration_tx(&tx, &req.session_ref)?;
     let created_at = existing
         .as_ref()
         .map(|e| e.created_at.clone())
