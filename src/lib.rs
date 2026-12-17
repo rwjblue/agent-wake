@@ -2,6 +2,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod jcs;
+pub mod mcp;
 pub mod model;
 pub mod notice;
 pub mod paths;

@@ -356,7 +356,6 @@ pub fn parse_schedule_timer_input(
         ],
     )?;
 
-    let request_id = require_str(obj, "request_id")?.to_string();
     let consumer_id = require_str(obj, "consumer_id")?.to_string();
     // Session-bound callers default to pinning their own session_ref when `pinned_session_ref`
     // is omitted (matching CLI behavior and docs/protocol.md §2.3 & §6.3); passing explicit
@@ -371,6 +370,30 @@ pub fn parse_schedule_timer_input(
         },
         Some(v) => parse_optional_session_ref_val(Some(v))?,
     };
+
+    parse_schedule_timer_fields(obj, consumer_id, pinned_session_ref, None)
+}
+
+/// Default delivery policy when omitted by a CLI or MCP caller:
+/// `wake_if_open` capped at the bound caller's configured `policy_ceiling` so
+/// cross-transport retries with the same `request_id` stay identical without
+/// exceeding an `inbox_only` or `notify` ceiling.
+pub(crate) fn default_schedule_policy(caller: &CallerContext) -> Policy {
+    match caller {
+        CallerContext::BoundAgent { policy_ceiling, .. } => {
+            std::cmp::min(*policy_ceiling, Policy::WakeIfOpen)
+        }
+        _ => Policy::WakeIfOpen,
+    }
+}
+
+pub(crate) fn parse_schedule_timer_fields(
+    obj: &Map<String, Value>,
+    consumer_id: String,
+    pinned_session_ref: Option<SessionRef>,
+    default_policy: Option<Policy>,
+) -> Result<ScheduleTimerInput> {
+    let request_id = require_str(obj, "request_id")?.to_string();
 
     let spec_obj = obj
         .get("schedule_spec")
@@ -418,8 +441,13 @@ pub fn parse_schedule_timer_input(
     };
 
     let allow_late_open_wake = optional_bool(obj, "allow_late_open_wake")?.unwrap_or(false);
-    let policy_str = require_str(obj, "policy")?;
-    let requested_policy = Policy::from_str(policy_str)?;
+    let requested_policy = match default_policy {
+        None => Policy::from_str(require_str(obj, "policy")?)?,
+        Some(default) => match optional_str(obj, "policy")? {
+            Some(p) => Policy::from_str(p)?,
+            None => default,
+        },
+    };
 
     let payload_obj = obj
         .get("payload")
@@ -560,7 +588,7 @@ fn reject_forbidden_command_fields_in_value(value: &Value) -> Result<()> {
     }
 }
 
-fn optional_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
+pub(crate) fn optional_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -623,7 +651,7 @@ fn reject_unknown_fields(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(
     Ok(())
 }
 
-fn require_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
+pub(crate) fn require_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     obj.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
         ApiError::new(
             ErrorCode::InvalidPayload,
@@ -632,7 +660,7 @@ fn require_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     })
 }
 
-fn require_u64(obj: &Map<String, Value>, key: &str) -> Result<u64> {
+pub(crate) fn require_u64(obj: &Map<String, Value>, key: &str) -> Result<u64> {
     let val = obj.get(key).ok_or_else(|| {
         ApiError::new(
             ErrorCode::InvalidPayload,
@@ -642,14 +670,14 @@ fn require_u64(obj: &Map<String, Value>, key: &str) -> Result<u64> {
     parse_safe_u64(val, key)
 }
 
-fn optional_u64(obj: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
+pub(crate) fn optional_u64(obj: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(val) => Ok(Some(parse_safe_u64(val, key)?)),
     }
 }
 
-fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
+pub(crate) fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -660,7 +688,7 @@ fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
     }
 }
 
-fn parse_safe_u64(val: &Value, key: &str) -> Result<u64> {
+pub(crate) fn parse_safe_u64(val: &Value, key: &str) -> Result<u64> {
     let Some(n) = val.as_u64() else {
         return Err(ApiError::new(
             ErrorCode::InvalidPayload,
@@ -679,7 +707,7 @@ fn parse_safe_u64(val: &Value, key: &str) -> Result<u64> {
     Ok(n)
 }
 
-fn require_delivery_id_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<u64>> {
+pub(crate) fn require_delivery_id_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<u64>> {
     let arr = obj.get(key).and_then(|v| v.as_array()).ok_or_else(|| {
         ApiError::new(
             ErrorCode::InvalidPayload,

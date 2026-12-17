@@ -4,6 +4,7 @@ Harness-independent, local-first durable inbox and event delivery service for AI
 
 - **Protocol contract:** [`docs/protocol.md`](docs/protocol.md) (`protocol_version: 1`)
 - **Portable timer scheduler:** [`docs/scheduler.md`](docs/scheduler.md)
+- **Portable skill & local stdio MCP server:** [`docs/mcp.md`](docs/mcp.md) · [`skills/agent-wake/SKILL.md`](skills/agent-wake/SKILL.md)
 - **Client capability matrix:** [`docs/capabilities.md`](docs/capabilities.md)
 - **Protocol wire fixtures:** [`fixtures/protocol/README.md`](fixtures/protocol/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
@@ -89,7 +90,23 @@ cargo run --quiet -- scheduler stop --json
 rm -rf "$AGENT_WAKE_STATE_DIR"
 ```
 
-Exit codes: `0` on success (`--help`/`--version` included), `1` on any argument or typed protocol error (with a single `protocol_version: 1` JSON object on stdout when `--json` or `wire` is used). Run `agent-wake status --check` to execute an explicit `PRAGMA quick_check` integrity scan on an existing store.
+## Portable Skill and Local Stdio MCP Server
+
+Harnesses with no native wake plugin can share the exact same SQLite inbox and scheduler via the portable skill ([`skills/agent-wake/SKILL.md`](skills/agent-wake/SKILL.md)) and the bound stdio MCP server (`agent-wake mcp`):
+
+```bash
+export AGENT_WAKE_STATE_DIR="$(mktemp -d)"
+cat <<'EOF' | cargo run --quiet -- --as-bound-consumer inbox:ops mcp
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1.0"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+EOF
+rm -rf "$AGENT_WAKE_STATE_DIR"
+```
+
+See [`docs/mcp.md`](docs/mcp.md) for the shortest working end-to-end MCP ↔ CLI example, launch-time identity binding, and which capabilities (passive notifications, next-turn injection, idle-model wake, closed-session resume) require a native harness adapter.
+
+Exit codes: `0` on success (`--help`/`--version` included), `1` on any argument or typed protocol error (with a single `protocol_version: 1` JSON object on stdout when `--json` or `wire` is used; `mcp` keeps stdout strictly JSON-RPC 2.0 and writes startup diagnostics to stderr). Run `agent-wake status --check` to execute an explicit `PRAGMA quick_check` integrity scan on an existing store.
 
 ## Local Checks
 
