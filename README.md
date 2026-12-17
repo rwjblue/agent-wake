@@ -3,6 +3,7 @@
 Harness-independent, local-first durable inbox and event delivery service for AI coding agents.
 
 - **Protocol contract:** [`docs/protocol.md`](docs/protocol.md) (`protocol_version: 1`)
+- **Portable timer scheduler:** [`docs/scheduler.md`](docs/scheduler.md)
 - **Client capability matrix:** [`docs/capabilities.md`](docs/capabilities.md)
 - **Protocol wire fixtures:** [`fixtures/protocol/README.md`](fixtures/protocol/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
@@ -51,6 +52,42 @@ cargo run --quiet -- events snapshot --consumer inbox:ops --json
 ```
 
 Remove the disposable directory when finished: `rm -rf "$AGENT_WAKE_STATE_DIR"`.
+
+## Durable One-Shot Reminders Walkthrough (Disposable State)
+
+Schedule reminders that survive CLI exit without keeping an agent or model running, using a single per-profile scheduler process (`docs/scheduler.md`):
+
+```bash
+export AGENT_WAKE_STATE_DIR="$(mktemp -d)"
+
+# 1. Start the portable per-profile scheduler in the background
+cargo run --quiet -- scheduler start --json
+
+# 2. Schedule a short one-shot reminder; the scheduling CLI exits immediately
+SCHED_JSON="$(cargo run --quiet -- timers schedule \
+  --consumer inbox:ops \
+  --in 2s \
+  --subject-ref deploy:prod-us-east \
+  --summary "Recheck deployment health" \
+  --json)"
+echo "$SCHED_JSON"
+
+# 3. Reminder stays durably listed after the scheduling CLI exits
+cargo run --quiet -- timers list --json
+
+# 4. After 2s (no agent running), the scheduler emits one unread event into inbox:ops
+sleep 3
+cargo run --quiet -- events inbox --consumer inbox:ops --json
+
+# 5. Schedule and cancel a pending reminder before it fires
+STORE_INC="$(cargo run --quiet -- events snapshot --consumer inbox:ops --json | sed -n 's/.*"store_incarnation_id":"\([^"]*\)".*/\1/p')"
+CANCEL_ID="$(cargo run --quiet -- timers schedule --consumer inbox:ops --in 30s --subject-ref ops:tmp --summary "Temporary reminder" --json | sed -n 's/.*"timer_id":"\([^"]*\)".*/\1/p')"
+cargo run --quiet -- timers cancel --expected-store-incarnation "$STORE_INC" "$CANCEL_ID" --json
+
+# 6. Stop the background scheduler and remove the disposable state directory
+cargo run --quiet -- scheduler stop --json
+rm -rf "$AGENT_WAKE_STATE_DIR"
+```
 
 Exit codes: `0` on success (`--help`/`--version` included), `1` on any argument or typed protocol error (with a single `protocol_version: 1` JSON object on stdout when `--json` or `wire` is used). Run `agent-wake status --check` to execute an explicit `PRAGMA quick_check` integrity scan on an existing store.
 

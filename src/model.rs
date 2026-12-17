@@ -6,12 +6,16 @@ use std::str::FromStr;
 use crate::error::{ApiError, ErrorCode};
 
 pub const PROTOCOL_VERSION: u64 = 1;
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
+pub const MIN_READABLE_SCHEMA_VERSION: i32 = 1;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991; // 2^53 - 1
 pub const MIN_DEDUPE_RETENTION_DAYS: i64 = 30;
 pub const MAX_FUTURE_OCCURRED_AT_SKEW_HOURS: i64 = 24;
 pub const DEFAULT_INBOX_LIMIT: usize = 20;
 pub const MAX_INBOX_LIMIT: usize = 100;
+pub const DEFAULT_TIMER_LIST_LIMIT: usize = 20;
+pub const MAX_TIMER_LIST_LIMIT: usize = 100;
+pub const DEFAULT_TIMER_GRACE_SECONDS: i64 = 900;
 pub const MAX_ACK_BATCH: usize = 100;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_JSON_DEPTH: usize = 16;
@@ -308,6 +312,10 @@ pub struct DeliverySummary {
     pub pinned_session_ref: Option<SessionRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quarantine_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_id: Option<String>,
     pub wake_status: WakeStatus,
     pub kind: String,
     pub occurred_at: String,
@@ -329,6 +337,10 @@ pub struct DeliveryDetail {
     pub pinned_session_ref: Option<SessionRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quarantine_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence_id: Option<String>,
     pub wake_status: WakeStatus,
     pub kind: String,
     pub occurred_at: String,
@@ -411,4 +423,254 @@ pub struct StatusResponse {
     pub active_timers: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity_check: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimerState {
+    Scheduled,
+    Fired,
+    Canceled,
+    Expired,
+}
+
+impl TimerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::Fired => "fired",
+            Self::Canceled => "canceled",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for TimerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TimerState {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "scheduled" => Ok(Self::Scheduled),
+            "fired" => Ok(Self::Fired),
+            "canceled" => Ok(Self::Canceled),
+            "expired" => Ok(Self::Expired),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid timer state '{}'; expected one of scheduled, fired, canceled, expired.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeGrantState {
+    Active,
+    Consumed,
+    Revoked,
+}
+
+impl ResumeGrantState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Consumed => "consumed",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+impl FromStr for ResumeGrantState {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "active" => Ok(Self::Active),
+            "consumed" => Ok(Self::Consumed),
+            "revoked" => Ok(Self::Revoked),
+            _ => Err(ApiError::new(
+                ErrorCode::CorruptStore,
+                format!("Invalid resume_grant state '{}' in store.", s),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduleSpec {
+    Relative { delay_seconds: i64 },
+    Absolute { fire_at: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpireSpec {
+    None,
+    Absolute(String),
+    RelativeSeconds(i64),
+}
+
+impl ExpireSpec {
+    pub fn to_jcs_value(&self) -> Value {
+        match self {
+            Self::None => serde_json::json!({ "kind": "none" }),
+            Self::Absolute(ts) => serde_json::json!({ "kind": "absolute", "expires_at": ts }),
+            Self::RelativeSeconds(secs) => {
+                serde_json::json!({ "kind": "relative", "expire_after_seconds": secs })
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimerPayloadInput {
+    pub kind: String,
+    pub subject_ref: String,
+    pub summary: String,
+    pub details: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScheduleTimerInput {
+    pub request_id: String,
+    pub consumer_id: String,
+    pub pinned_session_ref: Option<SessionRef>,
+    pub schedule_spec: ScheduleSpec,
+    pub grace_seconds: i64,
+    pub expire_spec: ExpireSpec,
+    pub allow_late_open_wake: bool,
+    pub requested_policy: Policy,
+    pub payload: TimerPayloadInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTimerResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub timer_id: String,
+    pub occurrence_id: String,
+    pub consumer_id: String,
+    pub pinned_session_ref: Option<SessionRef>,
+    pub requested_policy: Policy,
+    pub resume_grant_id: Option<String>,
+    pub fire_at: String,
+    pub grace_seconds: i64,
+    pub grace_until: String,
+    pub expires_at: Option<String>,
+    pub allow_late_open_wake: bool,
+    pub state: TimerState,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerSummary {
+    pub timer_id: String,
+    pub occurrence_id: String,
+    pub consumer_id: String,
+    pub target_kind: TargetKind,
+    pub pinned_session_ref: Option<SessionRef>,
+    pub requested_policy: Policy,
+    pub resume_grant_id: Option<String>,
+    pub fire_at: String,
+    pub grace_seconds: i64,
+    pub grace_until: String,
+    pub expires_at: Option<String>,
+    pub allow_late_open_wake: bool,
+    pub state: TimerState,
+    pub kind: String,
+    pub subject_ref: String,
+    pub summary: String,
+    pub created_at: String,
+    pub settled_at: Option<String>,
+    pub delivery_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerDetail {
+    pub timer_id: String,
+    pub occurrence_id: String,
+    pub consumer_id: String,
+    pub target_kind: TargetKind,
+    pub pinned_session_ref: Option<SessionRef>,
+    pub requested_policy: Policy,
+    pub resume_grant_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_grant_state: Option<ResumeGrantState>,
+    pub schedule_spec: ScheduleSpec,
+    pub fire_at: String,
+    pub grace_seconds: i64,
+    pub grace_until: String,
+    pub expires_at: Option<String>,
+    pub allow_late_open_wake: bool,
+    pub state: TimerState,
+    pub kind: String,
+    pub subject_ref: String,
+    pub summary: String,
+    pub details: Map<String, Value>,
+    pub created_at: String,
+    pub settled_at: Option<String>,
+    pub delivery_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downgrade_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerListResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_health: Option<StoreHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_phase: Option<DaemonPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_incarnation_id: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timers: Option<Vec<TimerSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_after_fire_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_after_timer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimerShowResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_health: Option<StoreHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon_phase: Option<DaemonPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_incarnation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timer: Option<TimerDetail>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelTimerResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub timer_id: String,
+    pub occurrence_id: String,
+    pub state: TimerState,
+    pub settled_at: String,
 }

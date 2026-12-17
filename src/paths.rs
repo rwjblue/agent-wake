@@ -17,6 +17,9 @@ pub struct ProfilePaths {
     pub config_path: PathBuf,
     pub migrate_lock_path: PathBuf,
     pub daemon_phase_path: PathBuf,
+    pub scheduler_lock_path: PathBuf,
+    pub scheduler_wake_sock_path: PathBuf,
+    pub scheduler_log_path: PathBuf,
 }
 
 impl ProfilePaths {
@@ -32,6 +35,9 @@ impl ProfilePaths {
             config_path: profile_dir.join("config.json"),
             migrate_lock_path: profile_dir.join("migrate.lock"),
             daemon_phase_path: profile_dir.join("daemon-phase.json"),
+            scheduler_lock_path: profile_dir.join("scheduler.lock"),
+            scheduler_wake_sock_path: profile_dir.join("scheduler.wake.sock"),
+            scheduler_log_path: profile_dir.join("scheduler.log"),
             state_root: root,
             wake_profile: wake_profile.to_string(),
             profile_dir,
@@ -129,19 +135,117 @@ impl ProfilePaths {
         Ok(FileLockGuard { file })
     }
 
+    /// Acquires a non-blocking exclusive lock on `scheduler.lock`, electing at most one active
+    /// resident scheduler process for this profile without blocking direct CLI SQLite access.
+    ///
+    /// Retries briefly (up to 150 ms) on `WouldBlock` so transient shared lock probes from
+    /// concurrent read-only CLI commands never cause a false `lease_held_by_other`.
+    pub fn try_acquire_scheduler_lock(&self) -> Result<Option<FileLockGuard>> {
+        self.ensure_private_dirs()?;
+        let file = open_private_rw(&self.scheduler_lock_path)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+        loop {
+            match try_flock(&file, true) {
+                Ok(true) => return Ok(Some(FileLockGuard { file })),
+                Ok(false) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => {
+                    return Err(ApiError::new(
+                        ErrorCode::StoreUnreadable,
+                        format!("Failed to acquire scheduler.lock: {}", e),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Read-only check of whether an active scheduler holds `scheduler.lock`.
+    /// Never creates files or directories.
+    pub fn is_scheduler_lock_held(&self) -> Result<bool> {
+        if !path_exists_checked(&self.scheduler_lock_path)? {
+            return Ok(false);
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .open(&self.scheduler_lock_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(ApiError::new(
+                    ErrorCode::StoreUnreadable,
+                    format!(
+                        "Unable to inspect scheduler lock '{}': {}",
+                        self.scheduler_lock_path.display(),
+                        e
+                    ),
+                ));
+            }
+        };
+        match try_flock(&file, false) {
+            Ok(true) => {
+                let _ = unlock_flock(&file);
+                Ok(false)
+            }
+            Ok(false) => Ok(true),
+            Err(e) => Err(ApiError::new(
+                ErrorCode::StoreUnreadable,
+                format!("Unable to check scheduler lock: {}", e),
+            )),
+        }
+    }
+
+    /// Best-effort non-blocking wakeup nudge to an active scheduler listening on `scheduler.wake.sock`.
+    pub fn notify_scheduler_wake(&self) {
+        #[cfg(unix)]
+        {
+            if let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() {
+                let _ = sock.set_nonblocking(true);
+                let _ = sock.send_to(b"w", &self.scheduler_wake_sock_path);
+            }
+        }
+    }
+
     /// Reads optional daemon phase state without creating any files or spawning any daemon.
+    /// Cross-checks `scheduler.lock` so a `SIGKILL`ed scheduler does not leave a stale `"ready"` phase.
     pub fn observe_daemon_phase(&self) -> DaemonPhase {
-        let Ok(contents) = fs::read_to_string(&self.daemon_phase_path) else {
-            return DaemonPhase::Offline;
-        };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&contents) else {
-            return DaemonPhase::Offline;
-        };
-        match val.get("phase").and_then(|v| v.as_str()) {
-            Some("paused") => DaemonPhase::Paused,
-            Some("ready") => DaemonPhase::Ready,
-            Some("updating") => DaemonPhase::Updating,
-            _ => DaemonPhase::Offline,
+        let lock_held = self.is_scheduler_lock_held().unwrap_or(false);
+        let parsed = fs::read_to_string(&self.daemon_phase_path)
+            .ok()
+            .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok());
+
+        if let Some(val) = parsed {
+            let phase = val.get("phase").and_then(|v| v.as_str());
+            let managed_by_scheduler =
+                val.get("managed_by").and_then(|v| v.as_str()) == Some("scheduler");
+            return match phase {
+                Some("paused") => DaemonPhase::Paused,
+                Some("updating") => DaemonPhase::Updating,
+                Some("ready") => {
+                    if managed_by_scheduler && !lock_held {
+                        DaemonPhase::Offline
+                    } else {
+                        DaemonPhase::Ready
+                    }
+                }
+                _ => {
+                    if lock_held {
+                        DaemonPhase::Ready
+                    } else {
+                        DaemonPhase::Offline
+                    }
+                }
+            };
+        }
+
+        if lock_held {
+            DaemonPhase::Ready
+        } else {
+            DaemonPhase::Offline
         }
     }
 }
@@ -299,16 +403,19 @@ fn try_flock(file: &File, exclusive: bool) -> io::Result<bool> {
     } else {
         libc::LOCK_SH | libc::LOCK_NB
     };
-    let ret = unsafe { libc::flock(file.as_raw_fd(), flags) };
-    if ret == 0 {
-        Ok(true)
-    } else {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
-            Ok(false)
-        } else {
-            Err(err)
+    loop {
+        let ret = unsafe { libc::flock(file.as_raw_fd(), flags) };
+        if ret == 0 {
+            return Ok(true);
         }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        return Err(err);
     }
 }
 
@@ -320,22 +427,32 @@ fn flock_blocking(file: &File, exclusive: bool) -> io::Result<()> {
     } else {
         libc::LOCK_SH
     };
-    let ret = unsafe { libc::flock(file.as_raw_fd(), flags) };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    loop {
+        let ret = unsafe { libc::flock(file.as_raw_fd(), flags) };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
 }
 
 #[cfg(unix)]
 fn unlock_flock(file: &File) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+    loop {
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
 }
 

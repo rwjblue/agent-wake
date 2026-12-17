@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Timelike, Utc};
 
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{MAX_SAFE_INT, RESERVED_NAMESPACE_PREFIX, SessionRef};
@@ -253,3 +253,172 @@ pub fn validate_store_incarnation_id(id: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn validate_request_id(request_id: &str) -> Result<()> {
+    if request_id.is_empty() || request_id.len() > 256 || contains_ascii_control(request_id) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            "Invalid request_id: must be 1..=256 UTF-8 bytes and contain no ASCII control characters.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_timer_id(timer_id: &str) -> Result<()> {
+    validate_opaque_id("timer_id", timer_id)
+}
+
+/// Validates an RFC 3339 deadline timestamp with explicit `Z` or `±HH:MM` offset and `T` separator.
+/// Returns `ErrorCode::InvalidDeadline` on any malformed date, missing offset, or control character.
+pub fn validate_deadline_rfc3339(field: &str, value: &str) -> Result<DateTime<Utc>> {
+    if value.is_empty() || contains_ascii_control(value) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {}: must be a valid RFC 3339 timestamp with explicit Z or ±HH:MM offset.",
+                field
+            ),
+        ));
+    }
+    let has_t_sep =
+        value.as_bytes().get(10) == Some(&b'T') || value.as_bytes().get(10) == Some(&b't');
+    if !has_t_sep {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': must use RFC 3339 'T' separator and explicit timezone offset.",
+                field,
+                sanitize_for_display(value)
+            ),
+        ));
+    }
+    let parsed = DateTime::parse_from_rfc3339(value).map_err(|_| {
+        ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': must be a valid RFC 3339 timestamp with explicit Z or ±HH:MM offset.",
+                field,
+                sanitize_for_display(value)
+            ),
+        )
+    })?;
+    if parsed.nanosecond() >= 1_000_000_000 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': leap-second ':60' timestamps are not supported.",
+                field,
+                sanitize_for_display(value)
+            ),
+        ));
+    }
+    let utc = parsed.with_timezone(&Utc);
+    if utc.year() < 0 || utc.year() > 9999 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid {} '{}': resolved UTC year must be within RFC 3339 range 0000..=9999.",
+                field,
+                sanitize_for_display(value)
+            ),
+        ));
+    }
+    Ok(DateTime::from_timestamp_millis(utc.timestamp_millis()).unwrap_or(utc))
+}
+
+/// Parses a human-friendly relative duration such as `30s`, `15m`, `4h`, `1d`, or `1h30m`
+/// into non-negative seconds. Rejects empty, negative, unitless, unknown-unit, or overflowing values
+/// with `ErrorCode::InvalidDeadline`.
+pub fn parse_relative_duration(input: &str) -> Result<i64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || contains_ascii_control(trimmed) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            "Invalid relative duration: expected non-empty duration such as '30s', '15m', '4h', or '1h30m'.",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid relative duration '{}': negative delays are not permitted.",
+                sanitize_for_display(trimmed)
+            ),
+        ));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut total: i64 = 0;
+    let mut segments = 0usize;
+    while pos < bytes.len() {
+        let num_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == num_start || pos >= bytes.len() {
+            return Err(ApiError::new(
+                ErrorCode::InvalidDeadline,
+                format!(
+                    "Invalid relative duration '{}': expected <number><unit> segments using s, m, h, or d.",
+                    sanitize_for_display(trimmed)
+                ),
+            ));
+        }
+        let num: i64 = trimmed[num_start..pos].parse().map_err(|_| {
+            ApiError::new(
+                ErrorCode::InvalidDeadline,
+                format!(
+                    "Invalid relative duration '{}': delay overflows safe range.",
+                    sanitize_for_display(trimmed)
+                ),
+            )
+        })?;
+        let unit = bytes[pos];
+        pos += 1;
+        let multiplier: i64 = match unit {
+            b's' | b'S' => 1,
+            b'm' | b'M' => 60,
+            b'h' | b'H' => 3600,
+            b'd' | b'D' => 86_400,
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidDeadline,
+                    format!(
+                        "Invalid relative duration '{}': unsupported unit '{}'; expected s, m, h, or d.",
+                        sanitize_for_display(trimmed),
+                        unit as char
+                    ),
+                ));
+            }
+        };
+        let part = num.checked_mul(multiplier).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidDeadline,
+                format!(
+                    "Invalid relative duration '{}': delay overflows safe range.",
+                    sanitize_for_display(trimmed)
+                ),
+            )
+        })?;
+        total = total.checked_add(part).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidDeadline,
+                format!(
+                    "Invalid relative duration '{}': delay overflows safe range.",
+                    sanitize_for_display(trimmed)
+                ),
+            )
+        })?;
+        segments += 1;
+    }
+    if segments == 0 {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            "Invalid relative duration: expected at least one <number><unit> segment.",
+        ));
+    }
+    Ok(total)
+}
+
+pub const FORBIDDEN_COMMAND_FIELDS: &[&str] =
+    &["command", "shell", "exec", "argv", "script", "cmd"];

@@ -10,12 +10,16 @@ use crate::config::{BoundCallerConfig, CallerContext, ProfileConfig, RegisteredP
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::model::{
-    DEFAULT_INBOX_LIMIT, EventInput, MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS,
-    PROTOCOL_VERSION, Policy, PublishInput, SessionRef, StoreHealth, TargetScope,
+    DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
+    ExpireSpec, MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy,
+    PublishInput, ScheduleSpec, ScheduleTimerInput, SessionRef, StoreHealth, TargetScope,
+    TimerPayloadInput, TimerState,
 };
 use crate::paths::{ProfilePaths, STATE_DIR_ENV};
+use crate::scheduler::{self, DEFAULT_POLL_INTERVAL_MS, RunOptions};
 use crate::store::{self, InboxQuery};
-use crate::validate::{sanitize_for_display, validate_wake_profile};
+use crate::timers::{self, TimerListQuery};
+use crate::validate::{parse_relative_duration, sanitize_for_display, validate_wake_profile};
 use crate::wire;
 
 #[derive(Debug, Parser)]
@@ -113,6 +117,16 @@ pub enum Command {
     Events {
         #[command(subcommand)]
         command: EventsCommand,
+    },
+    /// Schedule, list, inspect, or cancel durable one-shot reminders.
+    Timers {
+        #[command(subcommand)]
+        command: TimersCommand,
+    },
+    /// Run or manage the portable per-profile timer scheduler process.
+    Scheduler {
+        #[command(subcommand)]
+        command: SchedulerCommand,
     },
     /// Execute a single cli_direct v1 JSON wire request from stdin and write the v1 JSON response to stdout.
     Wire,
@@ -273,6 +287,196 @@ pub struct AckArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum TimersCommand {
+    /// Schedule a durable one-shot reminder (accepts flags or JSON via --stdin).
+    Schedule(Box<TimerScheduleArgs>),
+    /// List reminders (defaults to active scheduled reminders). Read-only; never creates files or spawns a daemon.
+    List(TimerListArgs),
+    /// Show full metadata, schedule spec, and untrusted payload for one reminder. Read-only.
+    Show(TimerShowArgs),
+    /// Atomically cancel a scheduled reminder guarded by expected_store_incarnation_id.
+    Cancel(TimerCancelArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliTimerState {
+    #[value(name = "scheduled")]
+    Scheduled,
+    #[value(name = "fired")]
+    Fired,
+    #[value(name = "canceled")]
+    Canceled,
+    #[value(name = "expired")]
+    Expired,
+}
+
+impl From<CliTimerState> for TimerState {
+    fn from(s: CliTimerState) -> Self {
+        match s {
+            CliTimerState::Scheduled => TimerState::Scheduled,
+            CliTimerState::Fired => TimerState::Fired,
+            CliTimerState::Canceled => TimerState::Canceled,
+            CliTimerState::Expired => TimerState::Expired,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct TimerScheduleArgs {
+    /// Read timers.schedule JSON object from stdin.
+    #[arg(long)]
+    pub stdin: bool,
+
+    /// Target consumer_id (required unless supplied in --stdin JSON or derived from bound caller).
+    #[arg(long)]
+    pub consumer: Option<String>,
+
+    /// Caller-scoped idempotency request_id (auto-generated if omitted on CLI flags).
+    #[arg(long)]
+    pub request_id: Option<String>,
+
+    /// Relative delay duration such as 30s, 15m, 4h, or 1h30m.
+    #[arg(long = "in", conflicts_with_all = ["delay_seconds", "at"])]
+    pub in_duration: Option<String>,
+
+    /// Relative delay in seconds (integer >= 0).
+    #[arg(long, allow_hyphen_values = true, conflicts_with_all = ["in_duration", "at"])]
+    pub delay_seconds: Option<i64>,
+
+    /// Absolute RFC 3339 fire timestamp with explicit Z or ±HH:MM offset.
+    #[arg(long, conflicts_with_all = ["in_duration", "delay_seconds"])]
+    pub at: Option<String>,
+
+    /// Explicit grace window in seconds for late wake/resume authorization (default: 900).
+    #[arg(long, allow_hyphen_values = true)]
+    pub grace_seconds: Option<i64>,
+
+    /// Optional absolute RFC 3339 expiry timestamp (must be >= grace_until).
+    #[arg(long, conflicts_with = "expire_after_seconds")]
+    pub expires_at: Option<String>,
+
+    /// Optional expiry horizon in seconds after fire_at (must be >= grace_seconds).
+    #[arg(long, allow_hyphen_values = true, conflicts_with = "expires_at")]
+    pub expire_after_seconds: Option<i64>,
+
+    /// Allow open-session wake even after grace_until (never allows closed resume after grace).
+    #[arg(long)]
+    pub allow_late_open_wake: bool,
+
+    /// Requested delivery policy (default: wake_if_open on CLI flags).
+    #[arg(long, value_enum)]
+    pub policy: Option<CliPolicy>,
+
+    /// Optional pinned saved-session harness (requires --host-profile and --session-id).
+    #[arg(long, conflicts_with = "consumer_wide")]
+    pub harness: Option<String>,
+
+    /// Optional pinned saved-session host_profile (requires --harness and --session-id).
+    #[arg(long, conflicts_with = "consumer_wide")]
+    pub host_profile: Option<String>,
+
+    /// Optional pinned saved-session session_id (requires --harness and --host-profile).
+    #[arg(long, conflicts_with = "consumer_wide")]
+    pub session_id: Option<String>,
+
+    /// Explicitly opt out of auto-pinning for a session-bound caller (sets pinned_session_ref: null).
+    #[arg(long)]
+    pub consumer_wide: bool,
+
+    /// Event kind matching ^[a-z0-9._:-]{1,64}$ (default: reminder on CLI flags).
+    #[arg(long)]
+    pub kind: Option<String>,
+
+    /// Opaque subject reference, 1..=256 UTF-8 bytes.
+    #[arg(long)]
+    pub subject_ref: Option<String>,
+
+    /// Short human-readable reminder summary, 1..=512 UTF-8 bytes.
+    #[arg(long)]
+    pub summary: Option<String>,
+
+    /// Optional JSON object string for payload.details.
+    #[arg(long, conflicts_with = "details_stdin")]
+    pub details: Option<String>,
+
+    /// Read JSON object for payload.details from stdin (incompatible with --stdin).
+    #[arg(long, conflicts_with = "stdin")]
+    pub details_stdin: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TimerListArgs {
+    /// Optional consumer_id filter.
+    #[arg(long)]
+    pub consumer: Option<String>,
+
+    /// Optional explicit timer state filter (scheduled, fired, canceled, expired).
+    #[arg(long, value_enum)]
+    pub state: Option<CliTimerState>,
+
+    /// Include settled timers (fired, canceled, expired) when --state is omitted.
+    #[arg(long, visible_alias = "all")]
+    pub include_settled: bool,
+
+    /// Keyset pagination cursor timestamp from previous response's next_after_fire_at (requires --after-timer-id).
+    #[arg(long, requires = "after_timer_id")]
+    pub after_fire_at: Option<String>,
+
+    /// Keyset pagination cursor timer_id from previous response's next_after_timer_id (requires --after-fire-at).
+    #[arg(long, requires = "after_fire_at")]
+    pub after_timer_id: Option<String>,
+
+    /// Maximum reminders to return (1..=100, default: 20).
+    #[arg(long, default_value_t = DEFAULT_TIMER_LIST_LIMIT)]
+    pub limit: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct TimerShowArgs {
+    /// Optional consumer_id scope check.
+    #[arg(long)]
+    pub consumer: Option<String>,
+
+    /// Timer ID to inspect.
+    pub timer_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct TimerCancelArgs {
+    /// Expected store_incarnation_id observed from schedule/list/show/snapshot.
+    #[arg(long = "expected-store-incarnation")]
+    pub expected_store_incarnation: String,
+
+    /// Timer ID to cancel.
+    pub timer_id: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SchedulerCommand {
+    /// Run the portable single-profile timer scheduler loop in the foreground (owns scheduler.lock).
+    Run {
+        /// Maximum wall-clock recheck interval in milliseconds (50..=60000, default: 1000).
+        #[arg(long, default_value_t = DEFAULT_POLL_INTERVAL_MS)]
+        poll_interval_ms: u64,
+        /// Optional maximum runtime in milliseconds before clean exit (useful for bounded tests).
+        #[arg(long)]
+        max_runtime_ms: Option<u64>,
+    },
+    /// Start the per-profile scheduler detached in the background and wait until scheduler.lock is held.
+    Start {
+        /// Maximum wall-clock recheck interval in milliseconds (50..=60000, default: 1000).
+        #[arg(long, default_value_t = DEFAULT_POLL_INTERVAL_MS)]
+        poll_interval_ms: u64,
+    },
+    /// Stop the running per-profile scheduler cleanly via SIGTERM.
+    Stop,
+    /// Run a single synchronous due-timer sweep at the current wall clock and exit.
+    Tick,
+    /// Inspect scheduler lock state, daemon phase, active timer count, and next deadline (read-only).
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
     /// Show the current profile's local caller authority configuration.
     Show,
@@ -315,6 +519,9 @@ pub enum ConfigCommand {
         /// Optional pinned session_id.
         #[arg(long)]
         session_id: Option<String>,
+        /// Explicitly allow this bound session caller to mint bounded single-use resume_if_closed timer grants for its own session_ref.
+        #[arg(long)]
+        allow_resume_grants: bool,
     },
 }
 
@@ -711,6 +918,229 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 }
             }
         },
+        Command::Timers { command } => match command {
+            TimersCommand::Schedule(args) => {
+                let input = build_timer_schedule_input(*args, &caller, &paths.wake_profile)?;
+                let resp = timers::schedule(&paths, &caller, &input, now)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let mut human = format!(
+                    "Scheduled reminder {} (occurrence: {}, request_id: {})\n  store_incarnation_id: {}\n  consumer_id: {}\n  policy: {}\n  fire_at: {}\n  grace_until: {} ({}s)\n  expires_at: {}\n  state: {}\n  duplicate: {}\n",
+                    resp.timer_id,
+                    resp.occurrence_id,
+                    sanitize_for_display(&input.request_id),
+                    resp.store_incarnation_id,
+                    sanitize_for_display(&resp.consumer_id),
+                    resp.requested_policy,
+                    resp.fire_at,
+                    resp.grace_until,
+                    resp.grace_seconds,
+                    resp.expires_at.as_deref().unwrap_or("<none>"),
+                    resp.state,
+                    resp.duplicate,
+                );
+                if let Some(sr) = &resp.pinned_session_ref {
+                    human.push_str(&format!(
+                        "  pinned_session_ref: {}/{}/{}\n",
+                        sanitize_for_display(&sr.harness),
+                        sanitize_for_display(&sr.host_profile),
+                        sanitize_for_display(&sr.session_id),
+                    ));
+                }
+                if let Some(rg) = &resp.resume_grant_id {
+                    human.push_str(&format!("  resume_grant_id: {}\n", rg));
+                }
+                Ok(CmdOutput { json, human })
+            }
+            TimersCommand::List(args) => {
+                let query = TimerListQuery {
+                    consumer_id: args.consumer.clone(),
+                    state: args.state.map(Into::into),
+                    include_settled: args.include_settled,
+                    after_fire_at: args.after_fire_at.clone(),
+                    after_timer_id: args.after_timer_id.clone(),
+                    limit: args.limit,
+                };
+                let resp = timers::list(&paths, &caller, &query)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let mut human = String::new();
+                if resp.store_health == Some(StoreHealth::Updating) {
+                    human.push_str(&format!(
+                        "Store updating (retry_after_ms: {})\n",
+                        resp.retry_after_ms.unwrap_or(500)
+                    ));
+                } else {
+                    let list = resp.timers.as_deref().unwrap_or(&[]);
+                    let inc = resp
+                        .store_incarnation_id
+                        .as_ref()
+                        .and_then(|o| o.as_deref())
+                        .unwrap_or("<uninitialized>");
+                    human.push_str(&format!(
+                        "Timers (store_incarnation_id: {}, items: {}, has_more: {})\n",
+                        inc,
+                        list.len(),
+                        resp.has_more.unwrap_or(false),
+                    ));
+                    for t in list {
+                        human.push_str(&format!(
+                            "  {} [{}] fire_at={} consumer={} policy={} subject={} — {}\n",
+                            t.timer_id,
+                            t.state,
+                            t.fire_at,
+                            sanitize_for_display(&t.consumer_id),
+                            t.requested_policy,
+                            sanitize_for_display(&t.subject_ref),
+                            sanitize_for_display(&t.summary),
+                        ));
+                    }
+                }
+                Ok(CmdOutput { json, human })
+            }
+            TimersCommand::Show(args) => {
+                let resp = timers::show(&paths, &caller, &args.timer_id, args.consumer.as_deref())?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let human = if resp.store_health == Some(StoreHealth::Updating) {
+                    format!(
+                        "Store updating (retry_after_ms: {})\n",
+                        resp.retry_after_ms.unwrap_or(500)
+                    )
+                } else {
+                    let t = resp.timer.as_ref().ok_or_else(|| {
+                        ApiError::new(
+                            ErrorCode::CorruptStore,
+                            "Timer show response missing timer payload.",
+                        )
+                    })?;
+                    let inc = resp.store_incarnation_id.as_deref().unwrap_or("");
+                    let details_pretty =
+                        serde_json::to_string_pretty(&t.details).map_err(ser_err)?;
+                    format!(
+                        "Timer {} (occurrence: {})\n  store_incarnation_id: {}\n  consumer_id: {}\n  target_kind: {}\n  policy: {}\n  state: {}\n  fire_at: {}\n  grace_until: {} ({}s)\n  expires_at: {}\n  delivery_id: {}\n  resume_grant_id: {}\n  --- untrusted reminder payload ---\n  kind: {}\n  subject_ref: {}\n  summary: {}\n  details: {}\n",
+                        t.timer_id,
+                        t.occurrence_id,
+                        inc,
+                        sanitize_for_display(&t.consumer_id),
+                        t.target_kind.as_str(),
+                        t.requested_policy,
+                        t.state,
+                        t.fire_at,
+                        t.grace_until,
+                        t.grace_seconds,
+                        t.expires_at.as_deref().unwrap_or("<none>"),
+                        t.delivery_id
+                            .map(|id| id.to_string())
+                            .unwrap_or_else(|| "<none>".to_string()),
+                        t.resume_grant_id.as_deref().unwrap_or("<none>"),
+                        sanitize_for_display(&t.kind),
+                        sanitize_for_display(&t.subject_ref),
+                        sanitize_for_display(&t.summary),
+                        sanitize_for_display(&details_pretty),
+                    )
+                };
+                Ok(CmdOutput { json, human })
+            }
+            TimersCommand::Cancel(args) => {
+                let resp = timers::cancel(
+                    &paths,
+                    &caller,
+                    &args.expected_store_incarnation,
+                    &args.timer_id,
+                    now,
+                )?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let human = format!(
+                    "Canceled timer {} (occurrence: {})\n  store_incarnation_id: {}\n  state: {}\n  settled_at: {}\n",
+                    resp.timer_id,
+                    resp.occurrence_id,
+                    resp.store_incarnation_id,
+                    resp.state,
+                    resp.settled_at,
+                );
+                Ok(CmdOutput { json, human })
+            }
+        },
+        Command::Scheduler { command } => match command {
+            SchedulerCommand::Status => {
+                let resp = scheduler::status(&paths)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let mut human = format!(
+                    "Scheduler for profile '{}'\n  daemon_phase: {}\n  lock_held: {}\n  active_timers: {}\n",
+                    resp.wake_profile, resp.daemon_phase, resp.lock_held, resp.active_timers,
+                );
+                if let Some(pid) = resp.pid {
+                    human.push_str(&format!("  pid: {}\n", pid));
+                }
+                if let Some(next) = &resp.next_fire_at {
+                    human.push_str(&format!("  next_fire_at: {}\n", next));
+                }
+                Ok(CmdOutput { json, human })
+            }
+            SchedulerCommand::Tick => {
+                require_operator(&caller, "scheduler tick")?;
+                let resp = scheduler::tick_due_timers(&paths, now)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let human = format!(
+                    "Scheduler tick at {}: fired={}, expired={}, grants_revoked={}\n",
+                    resp.observed_at,
+                    resp.fired.len(),
+                    resp.expired.len(),
+                    resp.grants_revoked,
+                );
+                Ok(CmdOutput { json, human })
+            }
+            SchedulerCommand::Run {
+                poll_interval_ms,
+                max_runtime_ms,
+            } => {
+                require_operator(&caller, "scheduler run")?;
+                scheduler::run_foreground(
+                    &paths,
+                    RunOptions {
+                        poll_interval_ms,
+                        max_runtime_ms,
+                    },
+                )?;
+                let json = serde_json::json!({
+                    "protocol_version": PROTOCOL_VERSION,
+                    "ok": true,
+                    "wake_profile": paths.wake_profile,
+                    "daemon_phase": "offline",
+                });
+                let human = format!(
+                    "Scheduler stopped cleanly for profile '{}'.\n",
+                    paths.wake_profile
+                );
+                Ok(CmdOutput { json, human })
+            }
+            SchedulerCommand::Start { poll_interval_ms } => {
+                require_operator(&caller, "scheduler start")?;
+                let resp = scheduler::start_background(&paths, poll_interval_ms)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let human = format!(
+                    "Started scheduler for profile '{}' (pid: {}, daemon_phase: {})\n",
+                    resp.wake_profile, resp.pid, resp.daemon_phase,
+                );
+                Ok(CmdOutput { json, human })
+            }
+            SchedulerCommand::Stop => {
+                require_operator(&caller, "scheduler stop")?;
+                let resp = scheduler::stop_background(&paths)?;
+                let json = serde_json::to_value(&resp).map_err(ser_err)?;
+                let human = if resp.stopped {
+                    format!(
+                        "Stopped scheduler for profile '{}' (pid: {})\n",
+                        resp.wake_profile,
+                        resp.pid.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "Scheduler was not running for profile '{}'.\n",
+                        resp.wake_profile
+                    )
+                };
+                Ok(CmdOutput { json, human })
+            }
+        },
         Command::Config { command } => {
             require_operator(&caller, "config")?;
             let config_path = cli.config.unwrap_or_else(|| paths.config_path.clone());
@@ -768,6 +1198,7 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     harness,
                     host_profile,
                     session_id,
+                    allow_resume_grants,
                 } => {
                     let session_ref =
                         parse_optional_session_ref(harness, host_profile, session_id)?;
@@ -779,6 +1210,7 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                             producer_namespace: namespace,
                             policy_ceiling: policy_ceiling.into(),
                             session_ref,
+                            allow_resume_grants,
                         },
                     );
                     let mut save_paths = paths.clone();
@@ -1207,6 +1639,221 @@ fn build_publish_input(args: PublishArgs, active_profile: &str) -> Result<Publis
         },
         target_scope: TargetScope::Consumer,
         occurrence_id: None,
+    })
+}
+
+fn build_timer_schedule_input(
+    args: TimerScheduleArgs,
+    caller: &CallerContext,
+    active_profile: &str,
+) -> Result<ScheduleTimerInput> {
+    if args.stdin {
+        let raw = read_stdin_bounded(MAX_REQUEST_BYTES + 1)?;
+        let val = parse_strict_json_bytes(&raw)?;
+        let obj = val.as_object().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Stdin JSON for timers schedule must be an object.",
+            )
+        })?;
+        for forbidden in [
+            "actor_role",
+            "producer_namespace",
+            "producer_id",
+            "caller_context",
+        ] {
+            if obj.contains_key(forbidden) {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Field '{}' is not permitted in timer schedule payload; caller authority is derived strictly from local configuration.",
+                        forbidden
+                    ),
+                ));
+            }
+        }
+        wire::reject_forbidden_command_fields(obj)?;
+        if let Some(proto_val) = obj.get("protocol_version")
+            && proto_val.as_u64() != Some(PROTOCOL_VERSION)
+        {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedProtocolVersion,
+                format!(
+                    "Unsupported protocol_version in stdin payload; service supports [{}..{}].",
+                    PROTOCOL_VERSION, PROTOCOL_VERSION
+                ),
+            ));
+        }
+        if let Some(op_val) = obj.get("op") {
+            match op_val.as_str() {
+                Some("timers.schedule") => {}
+                Some(other) => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Stdin envelope op '{}' is invalid for timers schedule; expected 'timers.schedule'.",
+                            sanitize_for_display(other)
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        "Field 'op' in timer schedule payload must be the string 'timers.schedule'.",
+                    ));
+                }
+            }
+        }
+        if let Some(wp_val) = obj.get("wake_profile") {
+            let wp = wp_val.as_str().ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    "Field 'wake_profile' in timer schedule payload must be a string.",
+                )
+            })?;
+            validate_wake_profile(wp)?;
+            if wp != active_profile {
+                return Err(ApiError::new(
+                    ErrorCode::ConsumerUnauthorized,
+                    format!(
+                        "Stdin envelope wake_profile '{}' does not match active profile '{}'; callers cannot cross profile scopes.",
+                        sanitize_for_display(wp),
+                        sanitize_for_display(active_profile),
+                    ),
+                ));
+            }
+        }
+        return wire::parse_schedule_timer_input(obj, caller);
+    }
+
+    let bound_defaults = match caller {
+        CallerContext::BoundAgent {
+            consumer_id,
+            session_ref,
+            ..
+        } => Some((consumer_id.clone(), session_ref.clone())),
+        _ => None,
+    };
+
+    let consumer_id = match args.consumer {
+        Some(c) => c,
+        None => bound_defaults
+            .as_ref()
+            .map(|(c, _)| c.clone())
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    "Missing required --consumer (or use --stdin).",
+                )
+            })?,
+    };
+
+    let explicit_session_ref =
+        parse_optional_session_ref(args.harness, args.host_profile, args.session_id)?;
+    let pinned_session_ref = if args.consumer_wide {
+        None
+    } else {
+        match explicit_session_ref {
+            Some(sr) => Some(sr),
+            None => bound_defaults.and_then(|(_, sr)| sr),
+        }
+    };
+
+    let schedule_spec = if let Some(dur) = args.in_duration {
+        ScheduleSpec::Relative {
+            delay_seconds: parse_relative_duration(&dur)?,
+        }
+    } else if let Some(secs) = args.delay_seconds {
+        ScheduleSpec::Relative {
+            delay_seconds: secs,
+        }
+    } else if let Some(fire_at) = args.at {
+        ScheduleSpec::Absolute { fire_at }
+    } else {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            "Missing required deadline: specify one of --in <DURATION>, --delay-seconds <SECONDS>, or --at <RFC3339>.",
+        ));
+    };
+
+    let grace_seconds = args.grace_seconds.unwrap_or(DEFAULT_TIMER_GRACE_SECONDS);
+    let expire_spec = if let Some(exp) = args.expires_at {
+        ExpireSpec::Absolute(exp)
+    } else if let Some(secs) = args.expire_after_seconds {
+        ExpireSpec::RelativeSeconds(secs)
+    } else {
+        ExpireSpec::None
+    };
+
+    let requested_policy = args.policy.map(Into::into).unwrap_or(Policy::WakeIfOpen);
+
+    let request_id = match args.request_id {
+        Some(id) => id,
+        None => store::generate_prefixed_id("req_")?,
+    };
+
+    let kind = args.kind.unwrap_or_else(|| "reminder".to_string());
+    let subject_ref = args.subject_ref.ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            "Missing required --subject-ref (or use --stdin).",
+        )
+    })?;
+    let summary = args.summary.ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            "Missing required --summary (or use --stdin).",
+        )
+    })?;
+
+    let details: Map<String, Value> = if args.details_stdin {
+        let raw = read_stdin_bounded(MAX_REQUEST_BYTES + 1)?;
+        let val = parse_strict_json_bytes(&raw)?;
+        match val {
+            Value::Object(m) => {
+                wire::reject_forbidden_command_fields(&m)?;
+                m
+            }
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    "--details-stdin must contain a JSON object.",
+                ));
+            }
+        }
+    } else if let Some(raw_details) = args.details {
+        let val = parse_strict_json_bytes(raw_details.as_bytes())?;
+        match val {
+            Value::Object(m) => {
+                wire::reject_forbidden_command_fields(&m)?;
+                m
+            }
+            _ => {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    "--details must be a JSON object.",
+                ));
+            }
+        }
+    } else {
+        Map::new()
+    };
+
+    Ok(ScheduleTimerInput {
+        request_id,
+        consumer_id,
+        pinned_session_ref,
+        schedule_spec,
+        grace_seconds,
+        expire_spec,
+        allow_late_open_wake: args.allow_late_open_wake,
+        requested_policy,
+        payload: TimerPayloadInput {
+            kind,
+            subject_ref,
+            summary,
+            details,
+        },
     })
 }
 

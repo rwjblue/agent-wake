@@ -3,7 +3,9 @@ use agent_wake::jcs::canonical_publish_digest;
 use agent_wake::model::{EventInput, Policy, SessionRef, TargetScope};
 use agent_wake::notice::render_static_notice;
 use agent_wake::paths::ProfilePaths;
+use agent_wake::scheduler;
 use agent_wake::store;
+use agent_wake::timers;
 use agent_wake::wire;
 use chrono::{DateTime, Utc};
 use rusqlite::Connection;
@@ -864,4 +866,169 @@ fn replay_story_1_pinned_session_show_and_ack_frames() {
     assert_eq!(r8["acknowledged"], serde_json::json!([seeded2.delivery_id]));
     assert_eq!(r8["already_acked"], serde_json::json!([]));
     assert_eq!(r8["not_found"], serde_json::json!([]));
+}
+
+#[test]
+fn replay_aw09_timer_schedule_fire_downgrade_and_expiry_fixtures() {
+    // 1. story-1-deployment-timer-open.json step 1 (timers.schedule) + step 2 (scheduler fire)
+    let open_doc = load_fixture("story-1-deployment-timer-open.json");
+    let open_step1 = &open_doc["steps"][0];
+    let tmp1 = TempDir::new().unwrap();
+    let paths1 = ProfilePaths::resolve(Some(tmp1.path()), "default").unwrap();
+    let init1 = store::init_store(&paths1, ts("2026-12-15T18:00:00Z")).unwrap();
+    let op1 = caller_from_fixture_context(&open_step1["caller_context"]);
+
+    let (sched1, ok1) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&open_step1["request"]).unwrap(),
+        &paths1,
+        &op1,
+        ts(open_step1["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok1, "story-1 open step 1 failed: {}", sched1);
+    assert_eq!(sched1["store_incarnation_id"], init1.store_incarnation_id);
+    assert_eq!(sched1["requested_policy"], "resume_if_closed");
+    assert_eq!(sched1["fire_at"], open_step1["response"]["fire_at"]);
+    assert_eq!(sched1["grace_until"], open_step1["response"]["grace_until"]);
+    assert_eq!(sched1["expires_at"], open_step1["response"]["expires_at"]);
+    assert_eq!(sched1["state"], "scheduled");
+    assert_eq!(sched1["duplicate"], false);
+    assert!(sched1["timer_id"].as_str().unwrap().starts_with("tmr_"));
+    assert!(
+        sched1["occurrence_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("occ_")
+    );
+    assert!(
+        sched1["resume_grant_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("rg_")
+    );
+
+    // Step 2: fire at 2026-12-15T22:00:00Z
+    let tick1 = scheduler::tick_due_timers(&paths1, ts("2026-12-15T22:00:00Z")).unwrap();
+    assert_eq!(tick1.fired.len(), 1);
+    assert_eq!(
+        tick1.fired[0].timer_id,
+        sched1["timer_id"].as_str().unwrap()
+    );
+    assert_eq!(tick1.fired[0].effective_policy, Policy::ResumeIfClosed);
+    assert_eq!(tick1.fired[0].downgrade_reason, None);
+    let shown_delivery = store::show(
+        &paths1,
+        &op1,
+        open_doc["actors"]["consumer_id"].as_str().unwrap(),
+        tick1.fired[0].delivery_id,
+    )
+    .unwrap()
+    .delivery
+    .unwrap();
+    assert_eq!(shown_delivery.producer_namespace, "agent-wake:scheduler");
+    assert_eq!(
+        shown_delivery.occurrence_id.as_deref(),
+        sched1["occurrence_id"].as_str()
+    );
+    assert_eq!(
+        shown_delivery
+            .details
+            .get("timer_id")
+            .and_then(|v| v.as_str()),
+        sched1["timer_id"].as_str()
+    );
+
+    // 2. story-1-deployment-timer-closed-resume.json Branch C (late beyond grace -> downgrade + grant revoked)
+    let closed_doc = load_fixture("story-1-deployment-timer-closed-resume.json");
+    let branch_a_step1 = &closed_doc["branches"][0]["steps"][0];
+    let branch_c = &closed_doc["branches"][2];
+    let tmp_c = TempDir::new().unwrap();
+    let paths_c = ProfilePaths::resolve(Some(tmp_c.path()), "default").unwrap();
+    let op_c = caller_from_fixture_context(&branch_a_step1["caller_context"]);
+    let (sched_c, ok_c) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&branch_a_step1["request"]).unwrap(),
+        &paths_c,
+        &op_c,
+        ts(branch_a_step1["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok_c, "branch C schedule failed: {}", sched_c);
+    let tick_c =
+        scheduler::tick_due_timers(&paths_c, ts(branch_c["observed_clock"].as_str().unwrap()))
+            .unwrap();
+    assert_eq!(tick_c.fired.len(), 1);
+    assert_eq!(tick_c.fired[0].effective_policy, Policy::Notify);
+    assert_eq!(
+        tick_c.fired[0].downgrade_reason.as_deref(),
+        Some("late_beyond_grace")
+    );
+    let detail_c = timers::show(&paths_c, &op_c, sched_c["timer_id"].as_str().unwrap(), None)
+        .unwrap()
+        .timer
+        .unwrap();
+    assert_eq!(detail_c.state.as_str(), "fired");
+    assert_eq!(
+        detail_c.resume_grant_state.map(|s| s.as_str()),
+        Some("revoked")
+    );
+
+    // 3. story-1-deployment-timer-closed-resume.json Branch D (past expiry -> expired, 0 deliveries, grant revoked)
+    let branch_d = &closed_doc["branches"][3];
+    let tmp_d = TempDir::new().unwrap();
+    let paths_d = ProfilePaths::resolve(Some(tmp_d.path()), "default").unwrap();
+    let (sched_d, ok_d) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&branch_a_step1["request"]).unwrap(),
+        &paths_d,
+        &op_c,
+        ts(branch_a_step1["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok_d);
+    let tick_d =
+        scheduler::tick_due_timers(&paths_d, ts(branch_d["observed_clock"].as_str().unwrap()))
+            .unwrap();
+    assert_eq!(tick_d.fired.len(), 0);
+    assert_eq!(tick_d.expired.len(), 1);
+    let detail_d = timers::show(&paths_d, &op_c, sched_d["timer_id"].as_str().unwrap(), None)
+        .unwrap()
+        .timer
+        .unwrap();
+    assert_eq!(detail_d.state.as_str(), "expired");
+    assert_eq!(detail_d.delivery_id, None);
+    assert_eq!(
+        detail_d.resume_grant_state.map(|s| s.as_str()),
+        Some("revoked")
+    );
+
+    // 4. trace-headless-and-capability-gaps.json steps 5 & 6
+    let headless_doc = load_fixture("trace-headless-and-capability-gaps.json");
+    let headless_steps = headless_doc["scenarios"][0]["steps"].as_array().unwrap();
+    let s5 = &headless_steps[4];
+    let s6 = &headless_steps[5];
+    let tmp_h = TempDir::new().unwrap();
+    let paths_h = ProfilePaths::resolve(Some(tmp_h.path()), "default").unwrap();
+    let op_h = caller_from_fixture_context(&s5["caller_context"]);
+
+    let (r5, ok5) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&s5["request"]).unwrap(),
+        &paths_h,
+        &op_h,
+        ts(s5["timestamp"].as_str().unwrap()),
+    );
+    assert!(ok5, "headless step 5 failed: {}", r5);
+    assert_eq!(r5["consumer_id"], "inbox:ops");
+    assert_eq!(r5["pinned_session_ref"], Value::Null);
+    assert_eq!(r5["requested_policy"], "inbox_only");
+    assert_eq!(r5["resume_grant_id"], Value::Null);
+    assert_eq!(r5["fire_at"], s5["response"]["fire_at"]);
+    assert_eq!(r5["grace_until"], s5["response"]["grace_until"]);
+    assert_eq!(r5["expires_at"], Value::Null);
+    assert_eq!(r5["state"], "scheduled");
+
+    let (r6, ok6) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&s6["request"]).unwrap(),
+        &paths_h,
+        &op_h,
+        ts(s6["timestamp"].as_str().unwrap()),
+    );
+    assert!(!ok6);
+    assert_eq!(r6["error"]["code"], "resume_unsupported");
+    assert_eq!(r6["error"]["retryable"], false);
 }

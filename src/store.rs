@@ -13,9 +13,9 @@ use crate::jcs::canonical_publish_digest;
 use crate::model::{
     AckResponse, DEFAULT_INBOX_LIMIT, DaemonPhase, DeliveryDetail, DeliverySummary, InboxResponse,
     MAX_ACK_BATCH, MAX_FUTURE_OCCURRED_AT_SKEW_HOURS, MAX_INBOX_LIMIT, MAX_SAFE_INT,
-    MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy, PublishInput, PublishReceipt,
-    SCHEMA_VERSION, SessionRef, ShowResponse, SnapshotResponse, StatusResponse, StoreHealth,
-    TargetKind, TargetScope, UPDATING_RETRY_AFTER_MS, WakeStatus,
+    MIN_DEDUPE_RETENTION_DAYS, MIN_READABLE_SCHEMA_VERSION, PROTOCOL_VERSION, Policy, PublishInput,
+    PublishReceipt, SCHEMA_VERSION, SessionRef, ShowResponse, SnapshotResponse, StatusResponse,
+    StoreHealth, TargetKind, TargetScope, UPDATING_RETRY_AFTER_MS, WakeStatus,
 };
 use crate::paths::{
     ProfilePaths, ReadLockState, open_private_rw, path_exists_checked, set_file_private_perms,
@@ -116,6 +116,76 @@ CREATE INDEX idx_dedupe_receipts_accepted_at ON dedupe_receipts (accepted_at_uni
 CREATE INDEX idx_dedupe_receipts_delivery_id ON dedupe_receipts (delivery_id);
 "#;
 
+const SCHEMA_V2_TABLES_SQL: &str = r#"
+CREATE TABLE timers (
+    timer_id TEXT PRIMARY KEY,
+    occurrence_id TEXT NOT NULL UNIQUE,
+    caller_principal TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    schedule_spec_sha256 TEXT NOT NULL,
+    schedule_spec_json TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('consumer', 'session')),
+    pinned_harness TEXT NULL,
+    pinned_host_profile TEXT NULL,
+    pinned_session_id TEXT NULL,
+    requested_policy TEXT NOT NULL CHECK (requested_policy IN ('inbox_only', 'notify', 'wake_if_open', 'resume_if_closed')),
+    allow_late_open_wake INTEGER NOT NULL DEFAULT 0 CHECK (allow_late_open_wake IN (0, 1)),
+    resume_grant_id TEXT NULL UNIQUE,
+    payload_kind TEXT NOT NULL,
+    payload_subject_ref TEXT NOT NULL,
+    payload_summary TEXT NOT NULL,
+    payload_details_json TEXT NOT NULL,
+    fire_at TEXT NOT NULL,
+    fire_at_unix_ms INTEGER NOT NULL,
+    grace_seconds INTEGER NOT NULL CHECK (grace_seconds >= 0),
+    grace_until TEXT NOT NULL,
+    grace_until_unix_ms INTEGER NOT NULL,
+    expires_at TEXT NULL,
+    expires_at_unix_ms INTEGER NULL,
+    state TEXT NOT NULL CHECK (state IN ('scheduled', 'fired', 'canceled', 'expired')),
+    created_at TEXT NOT NULL,
+    created_at_unix_ms INTEGER NOT NULL,
+    settled_at TEXT NULL,
+    settled_at_unix_ms INTEGER NULL,
+    delivery_id INTEGER NULL,
+    downgrade_reason TEXT NULL,
+    UNIQUE (caller_principal, request_id),
+    CHECK (
+        (target_kind = 'consumer' AND pinned_harness IS NULL AND pinned_host_profile IS NULL AND pinned_session_id IS NULL)
+        OR
+        (target_kind = 'session' AND pinned_harness IS NOT NULL AND pinned_host_profile IS NOT NULL AND pinned_session_id IS NOT NULL)
+    ),
+    CHECK (grace_until_unix_ms >= fire_at_unix_ms),
+    CHECK (expires_at_unix_ms IS NULL OR expires_at_unix_ms >= grace_until_unix_ms)
+);
+
+CREATE INDEX idx_timers_due ON timers (state, fire_at_unix_ms, created_at_unix_ms, timer_id);
+CREATE INDEX idx_timers_consumer_state ON timers (consumer_id, state, fire_at_unix_ms);
+
+CREATE TABLE resume_grants (
+    grant_id TEXT PRIMARY KEY,
+    store_incarnation_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL UNIQUE,
+    timer_id TEXT NOT NULL UNIQUE REFERENCES timers(timer_id),
+    issuer_principal TEXT NOT NULL,
+    wake_profile TEXT NOT NULL,
+    pinned_harness TEXT NOT NULL,
+    pinned_host_profile TEXT NOT NULL,
+    pinned_session_id TEXT NOT NULL,
+    max_attempts INTEGER NOT NULL DEFAULT 1 CHECK (max_attempts = 1),
+    grant_expires_at TEXT NOT NULL,
+    grant_expires_at_unix_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'consumed', 'revoked')),
+    created_at TEXT NOT NULL,
+    consumed_at TEXT NULL,
+    revoked_at TEXT NULL,
+    revoke_reason TEXT NULL
+);
+
+CREATE INDEX idx_resume_grants_active_expiry ON resume_grants (state, grant_expires_at_unix_ms);
+"#;
+
 #[derive(Debug, Clone)]
 pub struct StoreMeta {
     pub schema_version: i32,
@@ -149,7 +219,24 @@ pub fn format_utc_rfc3339(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-fn generate_prefixed_id(prefix: &str) -> Result<String> {
+/// Truncates a UTC timestamp to millisecond precision so stored `*_unix_ms` integer columns and
+/// serialized RFC 3339 deadline strings represent the exact same instant.
+pub fn truncate_to_millis(ts: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ts.timestamp_millis()).unwrap_or(ts)
+}
+
+/// Formats a UTC deadline timestamp preserving millisecond precision whenever sub-second millis are
+/// non-zero, and whole-second `Z` format when `subsec_millis == 0`.
+pub fn format_utc_rfc3339_ms(ts: DateTime<Utc>) -> String {
+    let truncated = truncate_to_millis(ts);
+    if truncated.timestamp_subsec_millis() == 0 {
+        truncated.to_rfc3339_opts(SecondsFormat::Secs, true)
+    } else {
+        truncated.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+}
+
+pub(crate) fn generate_prefixed_id(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 12];
     getrandom::getrandom(&mut bytes).map_err(|e| {
         ApiError::new(
@@ -165,7 +252,7 @@ fn generate_prefixed_id(prefix: &str) -> Result<String> {
     Ok(out)
 }
 
-fn map_sqlite_err(err: rusqlite::Error, context: &str) -> ApiError {
+pub(crate) fn map_sqlite_err(err: rusqlite::Error, context: &str) -> ApiError {
     match &err {
         rusqlite::Error::SqliteFailure(ffi_err, _) => match ffi_err.code {
             rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
@@ -204,7 +291,10 @@ fn map_sqlite_err(err: rusqlite::Error, context: &str) -> ApiError {
     }
 }
 
-fn open_readonly_checked(db_path: &Path, run_quick_check: bool) -> Result<(Connection, StoreMeta)> {
+pub(crate) fn open_readonly_checked(
+    db_path: &Path,
+    run_quick_check: bool,
+) -> Result<(Connection, StoreMeta)> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags)
         .map_err(|e| map_sqlite_err(e, "open read-only"))?;
@@ -216,7 +306,7 @@ fn open_readonly_checked(db_path: &Path, run_quick_check: bool) -> Result<(Conne
     Ok((conn, meta))
 }
 
-fn open_existing_rw_checked(
+pub(crate) fn open_existing_rw_checked(
     db_path: &Path,
     run_quick_check: bool,
 ) -> Result<(Connection, StoreMeta)> {
@@ -240,7 +330,7 @@ fn configure_rw_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn tighten_db_sidecar_perms(db_path: &Path) -> Result<()> {
+pub(crate) fn tighten_db_sidecar_perms(db_path: &Path) -> Result<()> {
     set_file_private_perms(db_path)?;
     let wal = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
     let shm = Path::new(&format!("{}-shm", db_path.display())).to_path_buf();
@@ -290,12 +380,12 @@ fn validate_existing_store(conn: &Connection, run_quick_check: bool) -> Result<S
         ));
     }
 
-    if user_version < SCHEMA_VERSION {
+    if user_version < MIN_READABLE_SCHEMA_VERSION {
         return Err(ApiError::new(
             ErrorCode::UnsupportedSchemaVersion,
             format!(
-                "Profile store schema version {} does not match supported version {}.",
-                user_version, SCHEMA_VERSION
+                "Profile store schema version {} is older than minimum supported version {}.",
+                user_version, MIN_READABLE_SCHEMA_VERSION
             ),
         )
         .with_details(serde_json::json!({
@@ -333,16 +423,17 @@ fn validate_existing_store(conn: &Connection, run_quick_check: bool) -> Result<S
         )
     })?;
 
-    if meta.schema_version != SCHEMA_VERSION {
+    if meta.schema_version != user_version {
         return Err(ApiError::new(
-            ErrorCode::UnsupportedSchemaVersion,
+            ErrorCode::CorruptStore,
             format!(
-                "Profile store metadata schema version {} does not match supported version {}.",
-                meta.schema_version, SCHEMA_VERSION
+                "Profile store metadata schema version {} does not match SQLite user_version {}.",
+                meta.schema_version, user_version
             ),
         )
         .with_details(serde_json::json!({
             "observed_schema_version": meta.schema_version,
+            "user_version": user_version,
             "supported_schema_version": SCHEMA_VERSION,
         })));
     }
@@ -362,14 +453,73 @@ fn validate_existing_store(conn: &Connection, run_quick_check: bool) -> Result<S
     Ok(meta)
 }
 
+fn apply_v1_to_v2_migration_on_conn(conn: &mut Connection) -> Result<()> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| map_sqlite_err(e, "migrate v1->v2 begin immediate"))?;
+    let current_version: i32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| map_sqlite_err(e, "migrate read user_version"))?;
+    if current_version == 1 {
+        tx.execute_batch(SCHEMA_V2_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "migrate v1->v2 create tables"))?;
+        tx.execute(
+            "UPDATE store_meta SET schema_version = ?1 WHERE singleton = 1",
+            params![SCHEMA_VERSION],
+        )
+        .map_err(|e| map_sqlite_err(e, "migrate update store_meta schema_version"))?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .map_err(|e| map_sqlite_err(e, "migrate set user_version"))?;
+    }
+    tx.commit()
+        .map_err(|e| map_sqlite_err(e, "migrate v1->v2 commit"))?;
+    Ok(())
+}
+
+/// Migrates an existing v1 store to v2 under exclusive `migrate.lock` on write paths only.
+/// Preserves `store_incarnation_id` and all existing deliveries/cursors/receipts.
+pub(crate) fn migrate_existing_v1_to_v2_if_needed(paths: &ProfilePaths) -> Result<()> {
+    if !path_exists_checked(&paths.db_path)? {
+        return Ok(());
+    }
+    let needs_migration = {
+        let _shared = paths.acquire_shared_migrate_lock()?;
+        let (_conn, meta) = open_readonly_checked(&paths.db_path, false)?;
+        meta.schema_version < SCHEMA_VERSION
+    };
+    if !needs_migration {
+        return Ok(());
+    }
+    let _exclusive = paths.acquire_exclusive_migrate_lock()?;
+    let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    if meta.schema_version == 1 {
+        apply_v1_to_v2_migration_on_conn(&mut conn)?;
+        tighten_db_sidecar_perms(&paths.db_path)?;
+    }
+    Ok(())
+}
+
+/// Ensures the profile store exists and is at `SCHEMA_VERSION` (`2`), initializing or migrating
+/// under `migrate.lock` as needed. Write/init paths only.
+pub(crate) fn ensure_writable_v2_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<()> {
+    if !path_exists_checked(&paths.db_path)? {
+        init_store(paths, now)?;
+        return Ok(());
+    }
+    migrate_existing_v1_to_v2_if_needed(paths)
+}
+
 /// Explicitly initializes a profile's private SQLite inbox store under `migrate.lock`.
 /// Builds the schema in a private staging file and renames it atomically into place so
 /// concurrent readers/writers never observe a half-initialized database.
-/// Idempotent when already initialized at `schema_version = 1`.
+/// Idempotent when already initialized; migrates v1 stores cleanly to v2 under `migrate.lock`.
 pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult> {
     let _guard = paths.acquire_exclusive_migrate_lock()?;
     if path_exists_checked(&paths.db_path)? {
-        let (_conn, meta) = open_existing_rw_checked(&paths.db_path, true)?;
+        let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, true)?;
+        if meta.schema_version == 1 {
+            apply_v1_to_v2_migration_on_conn(&mut conn)?;
+        }
         tighten_db_sidecar_perms(&paths.db_path)?;
         return Ok(InitResult {
             store_incarnation_id: meta.store_incarnation_id,
@@ -401,6 +551,8 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
             .map_err(|e| map_sqlite_err(e, "init begin immediate"))?;
         tx.execute_batch(SCHEMA_V1_SQL)
             .map_err(|e| map_sqlite_err(e, "init schema v1"))?;
+        tx.execute_batch(SCHEMA_V2_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "init schema v2"))?;
         tx.execute(
             "INSERT INTO store_meta (singleton, schema_version, store_incarnation_id, created_at, dedupe_retained_since) VALUES (1, ?1, ?2, ?3, ?4)",
             params![SCHEMA_VERSION, &incarnation_id, &created_at, &dedupe_floor],
@@ -497,6 +649,17 @@ pub fn status_with_check(
         )
         .map_err(|e| map_sqlite_err(e, "status counts"))?;
 
+    let active_timers: i64 = if meta.schema_version >= 2 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM timers WHERE state = 'scheduled'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| map_sqlite_err(e, "status active_timers"))?
+    } else {
+        0
+    };
+
     Ok(StatusResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: true,
@@ -510,7 +673,7 @@ pub fn status_with_check(
         state_dir: Some(paths.profile_dir.display().to_string()),
         total_deliveries: Some(total_deliveries.max(0) as u64),
         total_unread: Some(total_unread.max(0) as u64),
-        active_timers: Some(0),
+        active_timers: Some(active_timers.max(0) as u64),
         integrity_check: if run_quick_check {
             Some("ok".to_string())
         } else {
@@ -552,9 +715,7 @@ pub fn publish(
     let (_canonical_jcs, canonical_sha256) =
         canonical_publish_digest(&input.event, input.requested_policy, &input.target_scope)?;
 
-    if !path_exists_checked(&paths.db_path)? {
-        init_store(paths, now)?;
-    }
+    ensure_writable_v2_store(paths, now)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
     let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
@@ -920,6 +1081,40 @@ pub fn snapshot(
                 .map_err(|e| map_sqlite_err(e, "snapshot counts session"))?,
         };
 
+        let active_timers: i64 = if meta.schema_version >= 2 {
+            match &visibility {
+                VisibilityScope::OperatorAll => conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timers WHERE consumer_id = ?1 AND state = 'scheduled'",
+                        params![consumer_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_err(e, "snapshot active_timers operator"))?,
+                VisibilityScope::ConsumerOnly => conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timers WHERE consumer_id = ?1 AND state = 'scheduled' AND target_kind = 'consumer'",
+                        params![consumer_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_err(e, "snapshot active_timers consumer"))?,
+                VisibilityScope::ConsumerOrSession(sr) => conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM timers WHERE consumer_id = ?1 AND state = 'scheduled' \
+                           AND (target_kind = 'consumer' OR (target_kind = 'session' AND pinned_harness = ?2 AND pinned_host_profile = ?3 AND pinned_session_id = ?4))",
+                        params![
+                            consumer_id,
+                            &sr.harness,
+                            &sr.host_profile,
+                            &sr.session_id
+                        ],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| map_sqlite_err(e, "snapshot active_timers session"))?,
+            }
+        } else {
+            0
+        };
+
         Ok(SnapshotResponse {
             protocol_version: PROTOCOL_VERSION,
             ok: true,
@@ -931,7 +1126,7 @@ pub fn snapshot(
             cursor: Some(cursor_u64),
             unread_count: Some(unread_count.max(0) as u64),
             new_unread_count: Some(new_unread_count.max(0) as u64),
-            active_timers: Some(0),
+            active_timers: Some(active_timers.max(0) as u64),
         })
     })();
 
@@ -1071,7 +1266,7 @@ pub fn inbox(
                 let sql = format!(
                     "SELECT delivery_id, event_id, producer_namespace, requested_policy, effective_policy, \
                             target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                            quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
+                            quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
                      FROM deliveries \
                      WHERE consumer_id = ?1 AND delivery_id > ?2 AND delivery_id <= ?3{} \
                      ORDER BY delivery_id ASC LIMIT ?4",
@@ -1099,7 +1294,7 @@ pub fn inbox(
                 let sql = format!(
                     "SELECT delivery_id, event_id, producer_namespace, requested_policy, effective_policy, \
                             target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                            quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
+                            quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
                      FROM deliveries \
                      WHERE consumer_id = ?1 AND delivery_id > ?2 AND delivery_id <= ?3 \
                        AND target_kind = 'consumer'{} \
@@ -1128,7 +1323,7 @@ pub fn inbox(
                 let sql = format!(
                     "SELECT delivery_id, event_id, producer_namespace, requested_policy, effective_policy, \
                             target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                            quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
+                            quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, acked_at \
                      FROM deliveries \
                      WHERE consumer_id = ?1 AND delivery_id > ?2 AND delivery_id <= ?3 \
                        AND (target_kind = 'consumer' OR (target_kind = 'session' AND pinned_harness = ?5 AND pinned_host_profile = ?6 AND pinned_session_id = ?7)){} \
@@ -1230,7 +1425,7 @@ pub fn show(
             .query_row(
                 "SELECT delivery_id, event_id, consumer_id, producer_namespace, requested_policy, effective_policy, \
                         target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                        quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
+                        quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
                  FROM deliveries \
                  WHERE delivery_id = ?1 AND consumer_id = ?2",
                 params![delivery_id as i64, consumer_id],
@@ -1242,7 +1437,7 @@ pub fn show(
             .query_row(
                 "SELECT delivery_id, event_id, consumer_id, producer_namespace, requested_policy, effective_policy, \
                         target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                        quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
+                        quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
                  FROM deliveries \
                  WHERE delivery_id = ?1 AND consumer_id = ?2 AND target_kind = 'consumer'",
                 params![delivery_id as i64, consumer_id],
@@ -1254,7 +1449,7 @@ pub fn show(
             .query_row(
                 "SELECT delivery_id, event_id, consumer_id, producer_namespace, requested_policy, effective_policy, \
                         target_kind, pinned_harness, pinned_host_profile, pinned_session_id, \
-                        quarantine_reason, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
+                        quarantine_reason, downgrade_reason, occurrence_id, wake_status, kind, occurred_at, subject_ref, summary, details_json, acked_at \
                  FROM deliveries \
                  WHERE delivery_id = ?1 AND consumer_id = ?2 \
                    AND (target_kind = 'consumer' OR (target_kind = 'session' AND pinned_harness = ?3 AND pinned_host_profile = ?4 AND pinned_session_id = ?5))",
@@ -1677,6 +1872,10 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
         let mut staging_conn = Connection::open(&staging_path)
             .map_err(|e| map_sqlite_err(e, "open staging for incarnation rotation"))?;
         configure_rw_connection(&staging_conn)?;
+        let meta = validate_existing_store(&staging_conn, false)?;
+        if meta.schema_version == 1 {
+            apply_v1_to_v2_migration_on_conn(&mut staging_conn)?;
+        }
         let tx = staging_conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| map_sqlite_err(e, "rotate incarnation begin"))?;
@@ -1685,6 +1884,12 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
             params![&new_incarnation],
         )
         .map_err(|e| map_sqlite_err(e, "rotate store_meta incarnation"))?;
+        let revoked_at = format_utc_rfc3339(Utc::now());
+        tx.execute(
+            "UPDATE resume_grants SET state = 'revoked', revoked_at = ?1, revoke_reason = 'store_restored' WHERE state = 'active'",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "revoke resume grants on restore"))?;
         tx.commit()
             .map_err(|e| map_sqlite_err(e, "rotate incarnation commit"))?;
         let _ = staging_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1827,12 +2032,14 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<Result<DeliverySummary>> {
     let pinned_host_profile: Option<String> = row.get(7)?;
     let pinned_session_id: Option<String> = row.get(8)?;
     let quarantine_reason: Option<String> = row.get(9)?;
-    let wake_status_s: String = row.get(10)?;
-    let kind: String = row.get(11)?;
-    let occurred_at: String = row.get(12)?;
-    let subject_ref: String = row.get(13)?;
-    let summary: String = row.get(14)?;
-    let acked_at: Option<String> = row.get(15)?;
+    let downgrade_reason: Option<String> = row.get(10)?;
+    let occurrence_id: Option<String> = row.get(11)?;
+    let wake_status_s: String = row.get(12)?;
+    let kind: String = row.get(13)?;
+    let occurred_at: String = row.get(14)?;
+    let subject_ref: String = row.get(15)?;
+    let summary: String = row.get(16)?;
+    let acked_at: Option<String> = row.get(17)?;
 
     let parsed = (|| -> Result<DeliverySummary> {
         let target_kind = TargetKind::from_str(&target_kind_s)?;
@@ -1864,6 +2071,8 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<Result<DeliverySummary>> {
             target_kind,
             pinned_session_ref,
             quarantine_reason,
+            downgrade_reason,
+            occurrence_id,
             wake_status: WakeStatus::from_str(&wake_status_s)?,
             kind,
             occurred_at,
@@ -1887,13 +2096,15 @@ fn row_to_detail(row: &Row<'_>) -> rusqlite::Result<Result<DeliveryDetail>> {
     let pinned_host_profile: Option<String> = row.get(8)?;
     let pinned_session_id: Option<String> = row.get(9)?;
     let quarantine_reason: Option<String> = row.get(10)?;
-    let wake_status_s: String = row.get(11)?;
-    let kind: String = row.get(12)?;
-    let occurred_at: String = row.get(13)?;
-    let subject_ref: String = row.get(14)?;
-    let summary: String = row.get(15)?;
-    let details_json: String = row.get(16)?;
-    let acked_at: Option<String> = row.get(17)?;
+    let downgrade_reason: Option<String> = row.get(11)?;
+    let occurrence_id: Option<String> = row.get(12)?;
+    let wake_status_s: String = row.get(13)?;
+    let kind: String = row.get(14)?;
+    let occurred_at: String = row.get(15)?;
+    let subject_ref: String = row.get(16)?;
+    let summary: String = row.get(17)?;
+    let details_json: String = row.get(18)?;
+    let acked_at: Option<String> = row.get(19)?;
 
     let parsed = (|| -> Result<DeliveryDetail> {
         let target_kind = TargetKind::from_str(&target_kind_s)?;
@@ -1941,6 +2152,8 @@ fn row_to_detail(row: &Row<'_>) -> rusqlite::Result<Result<DeliveryDetail>> {
             target_kind,
             pinned_session_ref,
             quarantine_reason,
+            downgrade_reason,
+            occurrence_id,
             wake_status: WakeStatus::from_str(&wake_status_s)?,
             kind,
             occurred_at,
