@@ -1,4 +1,7 @@
 /target/
+/node_modules/
+/dist/
+/packages/pi/dist/
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm

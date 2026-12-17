@@ -5,6 +5,7 @@ Harness-independent, local-first durable inbox and event delivery service for AI
 - **Protocol contract:** [`docs/protocol.md`](docs/protocol.md) (`protocol_version: 1`)
 - **Portable timer scheduler:** [`docs/scheduler.md`](docs/scheduler.md)
 - **Portable skill & local stdio MCP server:** [`docs/mcp.md`](docs/mcp.md) · [`skills/agent-wake/SKILL.md`](skills/agent-wake/SKILL.md)
+- **Native Pi extension package:** [`packages/pi/README.md`](packages/pi/README.md) (`@rwjblue/pi-agent-wake`)
 - **Client capability matrix:** [`docs/capabilities.md`](docs/capabilities.md)
 - **Protocol wire fixtures:** [`fixtures/protocol/README.md`](fixtures/protocol/README.md)
 - **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
@@ -12,6 +13,7 @@ Harness-independent, local-first durable inbox and event delivery service for AI
 ## Requirements
 
 - Rust `1.100.1` (`rust-toolchain.toml` / `mise.toml`; bundles SQLite via `rusqlite`).
+- Node.js `>= 22.19.0` (pinned at `22.24.0` in `mise.toml`) for the native Pi extension package (`packages/pi`).
 - Install pinned tooling with `mise install` (or `rustup`).
 
 ## Five-Command Walkthrough (Disposable State)
@@ -122,3 +124,8 @@ This runs:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked --all-targets -- -D warnings`
 - `cargo test --locked`
+- `cargo build --locked`
+- `npm run typecheck`
+- `npm run build:pi`
+- `npm run verify:pi`
+- `npm run test:pi`
