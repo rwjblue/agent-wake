@@ -28,6 +28,8 @@ use crate::wake::{
     set_deliveries_wake_status, sweep_expired_tx, verify_store_incarnation,
 };
 
+use super::lock::verify_exclusive_writer_lock_held;
+
 fn validate_abs_path(field: &str, value: &str) -> Result<()> {
     if value.is_empty()
         || value.len() > 4096
@@ -145,7 +147,7 @@ pub fn resume_register(
     if let Some(lid) = &req.launcher_id {
         validate_opaque_id("launcher_id", lid)?;
     }
-    caller.authorize_resume_register(&req.session_ref, &req.consumer_id)?;
+    caller.authorize_resume_register(&req.session_ref, Some(&req.consumer_id))?;
 
     let (_shared, mut conn, meta) = open_writable_latest_rw(paths, now)?;
     let now = truncate_to_millis(now);
@@ -157,7 +159,7 @@ pub fn resume_register(
 
     let existing = load_registration_tx(&tx, &req.session_ref)?;
     if let Some(reg) = &existing {
-        caller.authorize_resume_register(&reg.session_ref, &reg.consumer_id)?;
+        caller.authorize_resume_register(&reg.session_ref, Some(&reg.consumer_id))?;
     }
 
     // D5 invariant: never mix incompatible exclusion mechanisms on the same writable history.
@@ -276,9 +278,9 @@ pub fn resume_unregister(
 
     let existing = load_registration_tx(&tx, &req.session_ref)?;
     if let Some(reg) = &existing {
-        caller.authorize_resume_register(&reg.session_ref, &reg.consumer_id)?;
+        caller.authorize_resume_register(&reg.session_ref, Some(&reg.consumer_id))?;
     } else {
-        caller.authorize_resume_claim(&req.session_ref, None)?;
+        caller.authorize_resume_register(&req.session_ref, None)?;
     }
 
     let (removed, archived) = if req.archive_only {
@@ -902,7 +904,7 @@ pub fn resume_claim(
         req.handoff_ttl_seconds
             .or(Some(DEFAULT_RESUME_HANDOFF_TTL_SECONDS)),
     )?;
-    caller.authorize_resume_claim(&req.session_ref, None)?;
+    caller.authorize_resume_claim()?;
 
     let cfg = ProfileConfig::load_optional(&paths.config_path)?;
     let (_shared, mut conn, _meta) =
@@ -968,9 +970,6 @@ pub fn resume_claim(
         })?;
     let delivery_id = delivery_id_i64 as u64;
 
-    // Authorize the resolved delivery consumer before performing any suppression or claim mutations.
-    caller.authorize_resume_claim(&req.session_ref, Some(&consumer_id))?;
-
     if tk != "session"
         || ph.as_deref() != Some(req.session_ref.harness.as_str())
         || php.as_deref() != Some(req.session_ref.host_profile.as_str())
@@ -1020,8 +1019,6 @@ pub fn resume_claim(
             "fallback_applied": "notify_and_inbox_only",
         })));
     };
-
-    caller.authorize_resume_claim(&req.session_ref, Some(&reg.consumer_id))?;
 
     if reg.archived {
         record_suppression(
@@ -1108,6 +1105,29 @@ pub fn resume_claim(
                 sanitize_for_display(&reg.exclusion_key),
                 reg.exclusion_mechanism
             ),
+        ));
+    }
+    // Verify server-side that an exclusive OS writer lock is genuinely held on the registered
+    // key (never trust self-attested `held_by_launcher: true` alone while live views hold SHARED).
+    if !verify_exclusive_writer_lock_held(paths, &reg.exclusion_key, reg.exclusion_mechanism)? {
+        record_suppression(
+            &tx,
+            now,
+            &consumer_id,
+            &req.session_ref,
+            Some(&req.launcher_id),
+            None,
+            "deferred",
+            Some(ErrorCode::SessionLockedLive.as_str()),
+            "writer_lock_not_verified",
+            &[delivery_id],
+        )?;
+        tx.commit()
+            .map_err(|e| map_sqlite_err(e, "resume.claim commit unverified lock"))?;
+        tighten_db_sidecar_perms(&paths.db_path)?;
+        return Err(ApiError::new(
+            ErrorCode::SessionLockedLive,
+            "Exclusive writer lock is not currently held on the registered exclusion key; refusing closed-session resume.",
         ));
     }
 

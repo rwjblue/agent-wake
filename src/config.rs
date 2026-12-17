@@ -1316,7 +1316,11 @@ impl CallerContext {
 
     /// Authorizes local trusted session registration/unregistration for closed-session resume.
     /// Permitted only for local operator CLI or a bound harness adapter matching the target session.
-    pub fn authorize_resume_register(&self, sr: &SessionRef, consumer_id: &str) -> Result<()> {
+    pub fn authorize_resume_register(
+        &self,
+        sr: &SessionRef,
+        consumer_id: Option<&str>,
+    ) -> Result<()> {
         match self {
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
             Self::BoundAdapter {
@@ -1342,15 +1346,15 @@ impl CallerContext {
                         "Bound adapter cannot register a different session_ref than configured.",
                     ));
                 }
-                if let Some(allowed) = allowed_consumers
-                    && !allowed.iter().any(|a| a == consumer_id)
+                if let (Some(allowed), Some(cid)) = (allowed_consumers, consumer_id)
+                    && !allowed.iter().any(|a| a == cid)
                 {
                     return Err(ApiError::new(
                         ErrorCode::ConsumerUnauthorized,
                         format!(
                             "Bound adapter '{}' is not authorized for consumer '{}'.",
                             sanitize_for_display(harness),
-                            sanitize_for_display(consumer_id)
+                            sanitize_for_display(cid)
                         ),
                     ));
                 }
@@ -1371,46 +1375,20 @@ impl CallerContext {
     }
 
     /// Authorizes `resume.claim` and closed-session launcher execution.
-    pub fn authorize_resume_claim(&self, sr: &SessionRef, consumer_id: Option<&str>) -> Result<()> {
+    ///
+    /// Restricted strictly to the local operator CLI and the internal scheduler so live
+    /// host adapters (`BoundAdapter`) cannot self-attest exclusive lock ownership or consume
+    /// single-use operator resume grants.
+    pub fn authorize_resume_claim(&self) -> Result<()> {
         match self {
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
-            Self::BoundAdapter {
-                harness,
-                allowed_consumers,
-                session_ref,
-            } => {
-                if sr.harness != *harness {
-                    return Err(ApiError::new(
-                        ErrorCode::SessionMismatch,
-                        format!(
-                            "Bound adapter '{}' cannot claim closed-session resume for harness '{}'.",
-                            sanitize_for_display(harness),
-                            sanitize_for_display(&sr.harness)
-                        ),
-                    ));
-                }
-                if let Some(bound_sr) = session_ref
-                    && bound_sr != sr
-                {
-                    return Err(ApiError::new(
-                        ErrorCode::SessionMismatch,
-                        "Bound adapter cannot claim closed-session resume for a different session_ref.",
-                    ));
-                }
-                if let (Some(allowed), Some(cid)) = (allowed_consumers, consumer_id)
-                    && !allowed.iter().any(|a| a == cid)
-                {
-                    return Err(ApiError::new(
-                        ErrorCode::ConsumerUnauthorized,
-                        format!(
-                            "Bound adapter '{}' is not authorized for consumer '{}'.",
-                            sanitize_for_display(harness),
-                            sanitize_for_display(cid)
-                        ),
-                    ));
-                }
-                Ok(())
-            }
+            Self::BoundAdapter { harness, .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                format!(
+                    "Bound adapter '{}' is not authorized to invoke resume.claim; closed-session resume claims are restricted to the local scheduler or operator CLI.",
+                    sanitize_for_display(harness)
+                ),
+            )),
             Self::RegisteredProducer { name, .. } => Err(ApiError::new(
                 ErrorCode::ResumeUnauthorized,
                 format!(

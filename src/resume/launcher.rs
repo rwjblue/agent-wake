@@ -752,33 +752,44 @@ struct ChildHandoffHandles {
     _lifeline_write_fd: Option<std::os::unix::io::OwnedFd>,
 }
 
+#[cfg(all(unix, not(target_os = "linux")))]
+static SPAWN_FD_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(unix)]
 fn create_lifeline_pipe()
 -> std::io::Result<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd)> {
     use std::os::unix::io::{FromRawFd, OwnedFd};
 
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(target_os = "linux")]
+    {
+        // Atomic O_CLOEXEC on both ends eliminates any fd inheritance race across concurrent workers.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS lacks pipe2(2); callers hold `SPAWN_FD_GUARD` across pipe creation + spawn so
+        // no concurrent worker's fork() can observe either fd before FD_CLOEXEC is applied.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
 
-    // Keep write end strictly in the launcher process (FD_CLOEXEC) so child death or
-    // launcher SIGKILL atomically delivers EOF on the child's read end.
-    let wflags = unsafe { libc::fcntl(fds[1], libc::F_GETFD) };
-    if wflags < 0 || unsafe { libc::fcntl(fds[1], libc::F_SETFD, wflags | libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(not(target_os = "linux"))]
+    for fd in [fds[0], fds[1]] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
 
-    // Child inherits the read end (clear FD_CLOEXEC) in non-blocking mode (O_NONBLOCK) so it
-    // can synchronously probe whether the launcher was still alive after acquiring its own lock.
-    let rfd_flags = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
-    if rfd_flags < 0
-        || unsafe { libc::fcntl(fds[0], libc::F_SETFD, rfd_flags & !libc::FD_CLOEXEC) } < 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
+    // Both ends remain FD_CLOEXEC in the parent; `pre_exec` clears FD_CLOEXEC on `read_fd`
+    // exclusively inside the spawned child. Mark `read_fd` O_NONBLOCK so the child can
+    // synchronously probe whether the launcher is still alive after acquiring its own lock.
     let rfl_flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
     if rfl_flags < 0
         || unsafe { libc::fcntl(fds[0], libc::F_SETFL, rfl_flags | libc::O_NONBLOCK) } < 0
@@ -836,24 +847,24 @@ fn spawn_supervised_child(
     cmd.env("AGENT_WAKE_RESUME_LOCK_HELD", "1");
     cmd.env("AGENT_WAKE_RESUME_TARGET_SESSION_ID", session_id);
 
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let _spawn_guard = SPAWN_FD_GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     #[cfg(unix)]
-    let (_inherited_flock_fd, _lifeline_read_fd, lifeline_write_fd) = {
+    let (child_inherit_fd, _lifeline_read_fd, lifeline_write_fd) = {
         use std::os::unix::io::AsRawFd;
 
-        if let Some(dup_fd) = writer_lock
-            .dup_inheritable_flock_fd()
-            .map_err(|e| std::io::Error::other(e.message))?
-        {
-            cmd.env("AGENT_WAKE_RESUME_LOCK_FD", dup_fd.as_raw_fd().to_string());
-            (Some(dup_fd), None, None)
+        if let Some(flock_fd) = writer_lock.flock_raw_fd() {
+            cmd.env("AGENT_WAKE_RESUME_LOCK_FD", flock_fd.to_string());
+            (Some(flock_fd), None, None)
         } else if let Some(child_lock_path) = writer_lock.child_lock_path() {
             let (read_fd, write_fd) = create_lifeline_pipe()?;
+            let read_raw = read_fd.as_raw_fd();
             cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", child_lock_path);
-            cmd.env(
-                "AGENT_WAKE_RESUME_LIFELINE_FD",
-                read_fd.as_raw_fd().to_string(),
-            );
-            (None, Some(read_fd), Some(write_fd))
+            cmd.env("AGENT_WAKE_RESUME_LIFELINE_FD", read_raw.to_string());
+            (Some(read_raw), Some(read_fd), Some(write_fd))
         } else {
             (None, None, None)
         }
@@ -875,12 +886,33 @@ fn spawn_supervised_child(
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
-    let child = cmd.spawn()?;
-    // Parent closes its copies of the child-inherited fds immediately after spawn so ONLY the
-    // child holds them, while keeping `lifeline_write_fd` open until supervision completes.
     #[cfg(unix)]
     {
-        drop(_inherited_flock_fd);
+        use std::os::unix::process::CommandExt;
+        // Isolate the resumed child in its own process group so timeout/shutdown termination
+        // can signal the whole group (including any forked grandchildren holding locks), and
+        // clear FD_CLOEXEC solely on this child's intended handoff fd after fork().
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if let Some(fd) = child_inherit_fd {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let child = cmd.spawn()?;
+    // Parent closes its copy of `lifeline_read_fd` immediately after spawn so ONLY the child
+    // holds it, while keeping `lifeline_write_fd` (and `writer_lock`) open until supervision ends.
+    #[cfg(unix)]
+    {
         drop(_lifeline_read_fd);
         Ok((
             child,
@@ -935,15 +967,28 @@ fn terminate_child(child: &mut Child, grace: StdDuration) -> Option<i32> {
     {
         let pid = child.id() as libc::pid_t;
         if pid > 0 {
+            // Child runs as its own process-group leader (`setpgid(0, 0)` in `pre_exec`), so
+            // `killpg` signals both the direct child and any forked grandchildren holding locks.
             unsafe {
-                let _ = libc::kill(pid, libc::SIGTERM);
+                if libc::killpg(pid, libc::SIGTERM) != 0 {
+                    let _ = libc::kill(pid, libc::SIGTERM);
+                }
             }
+            let mut exited_code = None;
             let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
                 if let Ok(Some(status)) = child.try_wait() {
-                    return status.code();
+                    exited_code = Some(status.code());
+                    break;
                 }
                 thread::sleep(StdDuration::from_millis(25));
+            }
+            // Force-terminate any straggling grandchildren still in the child's process group.
+            unsafe {
+                let _ = libc::killpg(pid, libc::SIGKILL);
+            }
+            if let Some(code) = exited_code {
+                return code;
             }
         }
     }

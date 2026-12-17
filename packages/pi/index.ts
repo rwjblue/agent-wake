@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { closeSync } from "node:fs";
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
@@ -22,6 +23,7 @@ import {
   exclusionKeyForSessionFile,
   getSharedLockMap,
   resolveStateRoot,
+  verifyInheritedFlockFd,
 } from "./lock.ts";
 import {
   CONSUMER_ENTRY_TYPE,
@@ -79,6 +81,7 @@ interface Binding {
   exclusionKey: string;
   liveLock?: PiSessionSharedLock;
   childExclusiveLock?: PiSessionChildExclusiveLock;
+  inheritedFlockFd?: number;
   liveLockFailed: boolean;
   liveLockReason?: string;
   resumeRegistered: boolean;
@@ -481,6 +484,15 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
       b.childExclusiveLock.release();
       b.childExclusiveLock = undefined;
     }
+    if (b.inheritedFlockFd !== undefined) {
+      const fd = b.inheritedFlockFd;
+      b.inheritedFlockFd = undefined;
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore if already closed.
+      }
+    }
   }
 
   function ensureConsumerEntryPersisted(b: Binding) {
@@ -612,6 +624,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     expectedSessionId?: string,
     childLockPath?: string,
     lifelineFd?: number,
+    flockFd?: number,
   ): Promise<void> {
     try {
       if (childLockPath) {
@@ -625,6 +638,24 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
           return;
         }
         b.childExclusiveLock = lockRes.lock;
+      } else if (flockFd !== undefined) {
+        const fdCheck = verifyInheritedFlockFd(flockFd);
+        if (!fdCheck.valid) {
+          process.stderr.write(
+            `agent-wake resume handoff refused: invalid inherited flock lock fd (${fdCheck.reason ?? "invalid"}).\n`,
+          );
+          await detach("resume_invalid_flock_fd");
+          b.ctx.shutdown();
+          return;
+        }
+        b.inheritedFlockFd = flockFd;
+      } else {
+        process.stderr.write(
+          "agent-wake resume handoff refused: missing kernel writer lock handoff (neither child lock path nor inherited flock fd provided).\n",
+        );
+        await detach("resume_missing_writer_lock");
+        b.ctx.shutdown();
+        return;
       }
       if (expectedSessionId && expectedSessionId !== b.sessionId) {
         process.stderr.write(
@@ -1331,6 +1362,9 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     const rawLifelineFd = process.env.AGENT_WAKE_RESUME_LIFELINE_FD?.trim();
     const parsedLifelineFd =
       rawLifelineFd && /^\d+$/.test(rawLifelineFd) ? Number.parseInt(rawLifelineFd, 10) : undefined;
+    const rawFlockFd = process.env.AGENT_WAKE_RESUME_LOCK_FD?.trim();
+    const parsedFlockFd =
+      rawFlockFd && /^\d+$/.test(rawFlockFd) ? Number.parseInt(rawFlockFd, 10) : undefined;
     const handoffMode = Boolean(rawHandoffToken && lockHeldByLauncher);
     if (handoffMode) {
       // Clear single-use handoff token and lock env vars immediately so child tools/subshells cannot read them.
@@ -1388,18 +1422,27 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     if (!handoffMode) {
       acquireOrReuseSharedLock(b);
       if (b.liveLockFailed) {
-        updateStatus(b);
-        if (ctx.mode === "tui") {
-          ctx.ui.notify(
-            "Agent Wake: an active closed-session resume run holds the exclusive writer lock for this chat. Prompts and session writes are blocked; wait for it to finish and reopen or /reload.",
-            "error",
-          );
-        } else {
-          process.stderr.write(
-            `agent-wake: refusing writable Pi session '${b.sessionId}' because an exclusive resume writer lock is held (${b.liveLockReason ?? "session_locked_exclusive"}).\n`,
-          );
-          ctx.shutdown();
+        // Fail closed before any built-in TUI command (/name, /model, /thinking, /compact, /tree,
+        // /fork) can append to the locked `.jsonl`: disable persistence on this doomed SessionManager
+        // instance and request immediate Pi shutdown in every mode (including TUI).
+        try {
+          const mutableSm = ctx.sessionManager as unknown as { persist?: unknown };
+          if (typeof mutableSm.persist === "boolean") {
+            mutableSm.persist = false;
+          }
+        } catch {
+          // Ignore if host exposes a frozen or proxy SessionManager; shutdown + event guards still apply.
         }
+        updateStatus(b);
+        const lockMsg =
+          "Agent Wake: this chat is locked by an active closed-session resume run. Closing this view to prevent concurrent writes; wait for it to finish and reopen.";
+        if (ctx.mode === "tui") {
+          ctx.ui.notify(lockMsg, "error");
+        }
+        process.stderr.write(
+          `agent-wake: refusing writable Pi session '${b.sessionId}' because an exclusive resume writer lock is held (${b.liveLockReason ?? "session_locked_exclusive"}).\n`,
+        );
+        ctx.shutdown();
         return;
       }
       ensureConsumerEntryPersisted(b);
@@ -1416,6 +1459,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         expectedTargetSessionId,
         childLockPath,
         parsedLifelineFd,
+        parsedFlockFd,
       );
     }
   }
@@ -1489,6 +1533,24 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     initializing = undefined;
     initializingReload = false;
     bindSession(ctx, isReload);
+  });
+
+  pi.on("session_before_compact", (_event, ctx) => {
+    if (current?.liveLockFailed && current.ctx.sessionManager === ctx.sessionManager) {
+      return { cancel: true };
+    }
+  });
+
+  pi.on("session_before_tree", (_event, ctx) => {
+    if (current?.liveLockFailed && current.ctx.sessionManager === ctx.sessionManager) {
+      return { cancel: true };
+    }
+  });
+
+  pi.on("session_before_fork", (_event, ctx) => {
+    if (current?.liveLockFailed && current.ctx.sessionManager === ctx.sessionManager) {
+      return { cancel: true };
+    }
   });
 
   pi.on("session_tree", (event, ctx) => {

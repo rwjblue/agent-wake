@@ -473,9 +473,13 @@ async function openPackedPiSession(options: {
   });
 
   const ui = makeUiHarness();
+  let shutdownRequested = false;
   await session.bindExtensions({
     mode: options.mode ?? "tui",
     uiContext: ui.uiContext,
+    shutdownHandler: () => {
+      shutdownRequested = true;
+    },
   });
 
   let disposePromise: Promise<void> | undefined;
@@ -508,6 +512,9 @@ async function openPackedPiSession(options: {
     },
     get uiPromptEnds() {
       return uiPromptEnds;
+    },
+    get shutdownRequested() {
+      return shutdownRequested;
     },
     dispose,
   };
@@ -2051,7 +2058,7 @@ test("21. Open or multi-view Pi session defers closed-session resume without lau
   assert.equal(provider.requests.length, reqsBefore + 1);
 });
 
-test("22. Pi refuses ordinary prompts and .jsonl writes while exclusive resume child lock is held", async (t) => {
+test("22. Pi fails closed (shuts down TUI and writes zero bytes to .jsonl) while exclusive resume lock is held", async (t) => {
   const provider = await startMockProvider();
   t.after(() => provider.close());
   const sb = makeSandbox(t);
@@ -2071,19 +2078,34 @@ test("22. Pi refuses ordinary prompts and .jsonl writes while exclusive resume c
   const contentBefore = readFileSync(fileA, "utf8");
   const reqsBefore = provider.requests.length;
 
-  // Opening a managed TUI view while the exclusive lock is held must fail closed: no consumer entry
-  // written to .jsonl, and ordinary prompts must be refused without hitting the provider or mutating .jsonl.
+  // Opening a managed TUI view while the exclusive lock is held must fail closed:
+  // notify the user, request Pi shutdown, write zero bytes to `.jsonl`, and prevent
+  // even built-in session mutations (/name, /thinking, prompts) from touching `.jsonl`.
   const smLocked = SessionManager.open(fileA, sb.sessionDir);
   const lockedView = await openPackedPiSession({ sb, sessionManager: smLocked });
+  assert.equal(
+    lockedView.shutdownRequested,
+    true,
+    "locked TUI view must request Pi shutdown immediately",
+  );
   assert.ok(
-    lockedView.ui.notifications.some((n) => n.level === "error" && n.msg.includes("exclusive writer lock")),
+    lockedView.ui.notifications.some(
+      (n) => n.level === "error" && n.msg.includes("active closed-session resume run"),
+    ),
     `expected error notification on locked bind, got: ${JSON.stringify(lockedView.ui.notifications)}`,
   );
   assert.equal(readFileSync(fileA, "utf8"), contentBefore, "bind must not write to .jsonl while locked");
 
+  // Exercise the exact session write paths used by Pi TUI built-ins (/name, /thinking, prompts).
+  lockedView.session.setSessionName("must-not-append-while-locked");
+  lockedView.session.setThinkingLevel("low");
   await lockedView.session.prompt("This prompt must be blocked while resume lock is held");
   assert.equal(provider.requests.length, reqsBefore, "blocked prompt must not hit provider");
-  assert.equal(readFileSync(fileA, "utf8"), contentBefore, "blocked prompt must not mutate .jsonl");
+  assert.equal(
+    readFileSync(fileA, "utf8"),
+    contentBefore,
+    "zero bytes may be appended to .jsonl by built-ins or prompts while exclusive lock is held",
+  );
 
   await lockedView.dispose();
   childLock.lock?.release();
@@ -2091,8 +2113,10 @@ test("22. Pi refuses ordinary prompts and .jsonl writes while exclusive resume c
   // Once the exclusive child lock is released, reopening the session works normally again.
   const smUnlocked = SessionManager.open(fileA, sb.sessionDir);
   const unlockedView = await openPackedPiSession({ sb, sessionManager: smUnlocked });
+  assert.equal(unlockedView.shutdownRequested, false);
   await unlockedView.session.prompt("Unlocked prompt succeeds");
   assert.equal(provider.requests.length, reqsBefore + 1);
+  assert.ok(readFileSync(fileA, "utf8").length > contentBefore.length);
   await unlockedView.dispose();
 });
 

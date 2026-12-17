@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -25,7 +25,11 @@ import {
   buildChildEnv,
   clientConfigFromEnv,
 } from "../../packages/pi/client.ts";
-import { PiSessionSharedLock, exclusionKeyForSessionFile } from "../../packages/pi/lock.ts";
+import {
+  PiSessionSharedLock,
+  exclusionKeyForSessionFile,
+  verifyInheritedFlockFd,
+} from "../../packages/pi/lock.ts";
 
 test("consumerIdForSession preserves valid UUIDs and hashes unsafe IDs", () => {
   assert.equal(
@@ -357,6 +361,27 @@ test("PiSessionSharedLock supports concurrent multi-view SHARED holders and rele
 
     lock2.lock?.release();
     assert.equal(lock2.lock?.held, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("verifyInheritedFlockFd accepts an open regular file fd and rejects closed or invalid fds", () => {
+  assert.equal(verifyInheritedFlockFd(-1).valid, false);
+  assert.equal(verifyInheritedFlockFd(2).valid, false);
+  assert.equal(verifyInheritedFlockFd(99999).valid, false);
+
+  const dir = mkdtempSync(join(tmpdir(), "aw-pi-flock-fd-test-"));
+  try {
+    const lockFile = join(dir, "writer.flock");
+    writeFileSync(lockFile, "");
+    const fd = openSync(lockFile, "r+");
+    try {
+      assert.equal(verifyInheritedFlockFd(fd).valid, true);
+    } finally {
+      closeSync(fd);
+    }
+    assert.equal(verifyInheritedFlockFd(fd).valid, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

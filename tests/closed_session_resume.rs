@@ -1315,6 +1315,13 @@ fn concurrent_resume_claims_enforce_max_launches_per_hour_atomically() {
         let inc = init.store_incarnation_id.clone();
         handles.push(std::thread::spawn(move || {
             let caller = CallerContext::local_operator(None).unwrap();
+            let _lock = try_acquire_exclusive_writer_lock(
+                &p,
+                &excl_key,
+                ExclusionMechanism::SqliteDeleteSharedExclusive,
+            )
+            .unwrap()
+            .expect("exclusive lock for burst session");
             b.wait();
             resume_claim(
                 &p,
@@ -1579,27 +1586,37 @@ fn resume_claim_enforces_bound_adapter_allowed_consumers() {
         allowed_consumers: Some(vec!["scoped:beta".to_string()]),
         session_ref: None,
     };
-    let err = resume_claim(
-        &paths,
-        &unauthorized_adapter,
-        &ResumeClaimRequest {
-            expected_store_incarnation_id: init.store_incarnation_id.clone(),
-            launcher_id: "lnch_unauth".to_string(),
-            occurrence_id: cand.occurrence_id.clone(),
-            resume_grant_id: cand.resume_grant_id.clone(),
-            session_ref: sr.clone(),
-            writer_exclusion: Some(WriterExclusionInfo {
-                exclusion_key: "scoped:alpha:key".to_string(),
-                mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
-                held_by_launcher: true,
-                handoff_mode: LockHandoffMode::LauncherHeldExclusive,
-            }),
-            handoff_ttl_seconds: Some(60),
-        },
-        now,
-    )
-    .expect_err("adapter restricted to scoped:beta must not claim scoped:alpha's resume grant");
-    assert_eq!(err.code, ErrorCode::ConsumerUnauthorized);
+    let authorized_adapter = CallerContext::BoundAdapter {
+        harness: "scoped".to_string(),
+        allowed_consumers: Some(vec!["scoped:alpha".to_string()]),
+        session_ref: Some(sr.clone()),
+    };
+
+    // Bound adapters (even scoped to the matching consumer and session) must never be able
+    // to call resume.claim or self-attest exclusive lock ownership.
+    for adapter in [&unauthorized_adapter, &authorized_adapter] {
+        let err = resume_claim(
+            &paths,
+            adapter,
+            &ResumeClaimRequest {
+                expected_store_incarnation_id: init.store_incarnation_id.clone(),
+                launcher_id: "lnch_adapter_denied".to_string(),
+                occurrence_id: cand.occurrence_id.clone(),
+                resume_grant_id: cand.resume_grant_id.clone(),
+                session_ref: sr.clone(),
+                writer_exclusion: Some(WriterExclusionInfo {
+                    exclusion_key: "scoped:alpha:key".to_string(),
+                    mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                    held_by_launcher: true,
+                    handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+                }),
+                handoff_ttl_seconds: Some(60),
+            },
+            now,
+        )
+        .expect_err("BoundAdapter must be denied resume.claim");
+        assert_eq!(err.code, ErrorCode::ResumeUnauthorized);
+    }
 
     // Verify no grant consumption, no suppression, no launch log, and no lease mutation occurred.
     let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
@@ -1634,13 +1651,6 @@ fn resume_claim_enforces_bound_adapter_allowed_consumers() {
     assert_eq!(leases, 0, "unauthorized claim must not take session lease");
     drop(conn);
 
-    // Authorized adapter for scoped:alpha can still claim cleanly.
-    let authorized_adapter = CallerContext::BoundAdapter {
-        harness: "scoped".to_string(),
-        allowed_consumers: Some(vec!["scoped:alpha".to_string()]),
-        session_ref: None,
-    };
-
     // Consumer-scoped adapter for scoped:beta must not overwrite scoped:alpha's existing registration
     // by passing consumer_id = scoped:beta with scoped:alpha's session_ref.
     let hijack_file = dir.path().join("hijack.jsonl");
@@ -1673,9 +1683,49 @@ fn resume_claim_enforces_bound_adapter_allowed_consumers() {
     assert_eq!(listed.registrations[0].exclusion_key, "scoped:alpha:key");
     assert!(!listed.registrations[0].archived);
 
+    // Even LocalOperatorCli self-attesting `held_by_launcher: true` while a live view holds
+    // SHARED (and no exclusive lock is held) must be rejected server-side without consuming grant.
+    let live_shared = try_acquire_shared_writer_lock(
+        &paths,
+        "scoped:alpha:key",
+        ExclusionMechanism::SqliteDeleteSharedExclusive,
+    )
+    .unwrap()
+    .expect("live view SHARED lock");
+    let unverified_err = resume_claim(
+        &paths,
+        &op,
+        &ResumeClaimRequest {
+            expected_store_incarnation_id: init.store_incarnation_id.clone(),
+            launcher_id: "lnch_unverified".to_string(),
+            occurrence_id: cand.occurrence_id.clone(),
+            resume_grant_id: cand.resume_grant_id.clone(),
+            session_ref: sr.clone(),
+            writer_exclusion: Some(WriterExclusionInfo {
+                exclusion_key: "scoped:alpha:key".to_string(),
+                mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                held_by_launcher: true,
+                handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            }),
+            handoff_ttl_seconds: Some(60),
+        },
+        now,
+    )
+    .expect_err("resume.claim must reject self-attested held_by_launcher while SHARED is held");
+    assert_eq!(unverified_err.code, ErrorCode::SessionLockedLive);
+    drop(live_shared);
+
+    // Once the live SHARED view closes and the launcher actually holds EXCLUSIVE, claim succeeds.
+    let excl_lock = try_acquire_exclusive_writer_lock(
+        &paths,
+        "scoped:alpha:key",
+        ExclusionMechanism::SqliteDeleteSharedExclusive,
+    )
+    .unwrap()
+    .expect("launcher EXCLUSIVE lock");
     let claimed = resume_claim(
         &paths,
-        &authorized_adapter,
+        &op,
         &ResumeClaimRequest {
             expected_store_incarnation_id: init.store_incarnation_id,
             launcher_id: "lnch_auth".to_string(),
@@ -1692,8 +1742,9 @@ fn resume_claim_enforces_bound_adapter_allowed_consumers() {
         },
         now,
     )
-    .expect("adapter authorized for scoped:alpha should claim cleanly");
+    .expect("operator holding real EXCLUSIVE lock should claim cleanly");
     assert!(claimed.ok);
+    drop(excl_lock);
 }
 
 #[cfg(unix)]
@@ -1867,4 +1918,108 @@ fn scheduler_stop_cancels_long_running_resume_child_and_reconciles() {
         shared.is_some(),
         "writer lock must be released after scheduler stop reaps child"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn timeout_kills_process_group_including_forked_grandchild_holding_lock() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let sfile = dir.path().join("sess-pgrp.jsonl");
+    fs::write(&sfile, "{}\n").unwrap();
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
+
+    // Wrapper spawns a grandchild that inherits the flock fd and ignores SIGTERM, then waits.
+    let wrapper = dir.path().join("fork-wrapper.sh");
+    write_executable_script(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\n(trap '' TERM; sleep 60) &\ngpid=$!\necho \"$gpid\" > \"{}\"\nwait\n",
+            grandchild_pid_file.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::default();
+    cfg.resume_launchers.insert(
+        "pgrp-launcher".to_string(),
+        ResumeLauncherConfig {
+            enabled: true,
+            harness: "pgrp".to_string(),
+            host_profile: None,
+            executable: wrapper.to_str().unwrap().to_string(),
+            args: vec!["{session_path}".to_string()],
+            env: BTreeMap::new(),
+            exclusion_mechanism: ExclusionMechanism::FlockContinuous,
+            handoff_mode: LockHandoffMode::InheritedLockFd,
+            stdin_mode: LauncherStdinMode::Null,
+            timeout_seconds: 5,
+            max_launches_per_hour: 10,
+        },
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let sr = SessionRef {
+        harness: "pgrp".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-pgrp".to_string(),
+    };
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "pgrp:sess".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: sfile.to_str().unwrap().to_string(),
+            exclusion_key: "pgrp:sess:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::FlockContinuous,
+            launcher_id: Some("pgrp-launcher".to_string()),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_due_resume_timer(&paths, &op, &sr, "pgrp:sess", "req-pgrp", 600, now);
+
+    let res = run_pending_resumes(&paths, &op, &ResumeRunOptions::default(), now).unwrap();
+    assert_eq!(res.results.len(), 1);
+    assert_eq!(res.results[0].outcome, "launched_interrupted");
+    assert_eq!(
+        res.results[0].reason.as_deref(),
+        Some("resume_child_timed_out")
+    );
+
+    // Confirm the grandchild was spawned and subsequently killed with the process group so
+    // the inherited flock lock is immediately free for live views.
+    let gpid: i32 = fs::read_to_string(&grandchild_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(gpid > 0);
+    // Allow a brief scheduling beat for kernel cleanup of SIGKILL'd grandchild fd table.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let shared = try_acquire_shared_writer_lock(
+            &paths,
+            "pgrp:sess:key",
+            ExclusionMechanism::FlockContinuous,
+        )
+        .unwrap();
+        if shared.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "forked grandchild PID {} still held inherited flock after process-group timeout kill",
+            gpid
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }

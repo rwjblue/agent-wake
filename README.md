@@ -92,6 +92,17 @@ cargo run --quiet -- scheduler stop --json
 rm -rf "$AGENT_WAKE_STATE_DIR"
 ```
 
+## Closed-Session Resume (Operator Setup)
+
+When you schedule an operator-authorized reminder with `--policy resume_if_closed`, Agent Wake can reopen the exact saved conversation once if you have closed it—and defer safely whenever that conversation is still open, busy, locked by another view, stopped, archived, missing, rate-limited, or past its grace window:
+
+1. **Configure a local launcher** for your harness with `agent-wake config set-resume-launcher` (use `--stdin-mode keep_open` for RPC harnesses like `pi --mode rpc` that exit on stdin EOF; see [`packages/pi/README.md`](packages/pi/README.md#closed-session-resume-setup) for a copy-pasteable Pi command).
+2. **Register saved sessions** (native adapters register automatically when you open a saved chat; inspect with `agent-wake resume list` and `agent-wake resume pending`).
+3. **Run the profile scheduler** (`agent-wake scheduler start`), or invoke `agent-wake resume run` for a one-shot pass.
+4. **Recover `interrupted` launches:** If a resumed child crashes, times out, or is cancelled by `agent-wake scheduler stop` before confirming its wake, Agent Wake fails closed (`interrupted`) and leaves the delivery unread. Inspect with `agent-wake wake diagnostics` and resolve with `agent-wake wake recover --attempt-id <id> --action dismiss` (or `--action retry --verified-old-sender-stopped`).
+
+See [`docs/protocol.md`](docs/protocol.md) §6.4 for the frozen closed-session resume contract and single-writer exclusion rules.
+
 ## Portable Skill and Local Stdio MCP Server
 
 Harnesses with no native wake plugin can share the exact same SQLite inbox and scheduler via the portable skill ([`skills/agent-wake/SKILL.md`](skills/agent-wake/SKILL.md)) and the bound stdio MCP server (`agent-wake mcp`):

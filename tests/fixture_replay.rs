@@ -1471,6 +1471,13 @@ fn replay_story_1_deployment_timer_closed_resume_branches_a_and_b() {
     let delivery_id = tick.fired[0].delivery_id;
 
     // Step 4: Launcher acquires continuous writer lock and atomically claims resume_grant_id.
+    let _launcher_lock = agent_wake::resume::try_acquire_exclusive_writer_lock(
+        &paths,
+        "pi:default:01a27bd3-92a2-720a-bb50-27f803815db5",
+        agent_wake::model::ExclusionMechanism::FlockContinuous,
+    )
+    .unwrap()
+    .expect("launcher exclusive writer lock");
     let mut step4_req = steps[3]["request"].clone();
     step4_req["expected_store_incarnation_id"] = serde_json::json!(inc);
     step4_req["occurrence_id"] = serde_json::json!(occ_id);

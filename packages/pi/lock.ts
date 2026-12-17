@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, mkdirSync, readSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, mkdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -108,6 +108,40 @@ function closeLockDb(db: DatabaseSync | undefined): void {
   }
 }
 
+export interface SharedLockAcquireOptions {
+  maxAttempts?: number;
+  retryDelayMs?: number;
+}
+
+const DEFAULT_SHARED_LOCK_MAX_ATTEMPTS = 5;
+const DEFAULT_SHARED_LOCK_RETRY_DELAY_MS = 30;
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(SLEEP_BUFFER, 0, 0, ms);
+}
+
+/**
+ * Verifies that an inherited `flock` lock file descriptor passed via `AGENT_WAKE_RESUME_LOCK_FD`
+ * is actually open and refers to a regular file (fails closed on EBADF or non-file fds).
+ */
+export function verifyInheritedFlockFd(fd: number): { valid: boolean; reason?: string } {
+  if (!Number.isInteger(fd) || fd < 3) {
+    return { valid: false, reason: "invalid_flock_fd" };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { valid: false, reason: "flock_fd_not_regular_file" };
+    }
+    return { valid: true };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return { valid: false, reason: code ? `flock_fd_${code.toLowerCase()}` : "flock_fd_invalid" };
+  }
+}
+
 export interface SharedLockAcquireResult {
   acquired: boolean;
   lock?: PiSessionSharedLock;
@@ -144,38 +178,58 @@ export class PiSessionSharedLock {
     this.exclusionKey = exclusionKey;
   }
 
-  static tryAcquire(stateRoot: string, exclusionKey: string): SharedLockAcquireResult {
+  static tryAcquire(
+    stateRoot: string,
+    exclusionKey: string,
+    options?: SharedLockAcquireOptions,
+  ): SharedLockAcquireResult {
     const lockPath = writerLockPath(stateRoot, exclusionKey);
     const childLockPath = writerChildLockPath(stateRoot, exclusionKey);
-    let db: DatabaseSync | undefined;
-    let childDb: DatabaseSync | undefined;
-    try {
-      db = openLockDb(lockPath);
-      db.exec("BEGIN DEFERRED;");
-      db.prepare("SELECT count(*) FROM sqlite_master").get();
+    const maxAttempts = Math.max(1, options?.maxAttempts ?? DEFAULT_SHARED_LOCK_MAX_ATTEMPTS);
+    const retryDelayMs = Math.max(0, options?.retryDelayMs ?? DEFAULT_SHARED_LOCK_RETRY_DELAY_MS);
 
-      childDb = openLockDb(childLockPath);
-      childDb.exec("BEGIN DEFERRED;");
-      childDb.prepare("SELECT count(*) FROM sqlite_master").get();
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let db: DatabaseSync | undefined;
+      let childDb: DatabaseSync | undefined;
+      try {
+        db = openLockDb(lockPath);
+        db.exec("BEGIN DEFERRED;");
+        db.prepare("SELECT count(*) FROM sqlite_master").get();
 
-      return {
-        acquired: true,
-        lock: new PiSessionSharedLock(db, childDb, lockPath, childLockPath, exclusionKey),
-      };
-    } catch (error) {
-      closeLockDb(childDb);
-      closeLockDb(db);
-      if (isSqliteBusyError(error)) {
+        childDb = openLockDb(childLockPath);
+        childDb.exec("BEGIN DEFERRED;");
+        childDb.prepare("SELECT count(*) FROM sqlite_master").get();
+
+        return {
+          acquired: true,
+          lock: new PiSessionSharedLock(db, childDb, lockPath, childLockPath, exclusionKey),
+        };
+      } catch (error) {
+        closeLockDb(childDb);
+        closeLockDb(db);
+        if (isSqliteBusyError(error)) {
+          // Bounded retry absorbs transient SQLITE_BUSY flickers when a concurrent failing
+          // EXCLUSIVE probe briefly holds PENDING or races first-open lock_anchor creation.
+          if (attempt + 1 < maxAttempts) {
+            sleepSyncMs(retryDelayMs);
+            continue;
+          }
+          return {
+            acquired: false,
+            reason: "session_locked_exclusive",
+          };
+        }
         return {
           acquired: false,
-          reason: "session_locked_exclusive",
+          reason: error instanceof Error ? error.message : String(error),
         };
       }
-      return {
-        acquired: false,
-        reason: error instanceof Error ? error.message : String(error),
-      };
     }
+
+    return {
+      acquired: false,
+      reason: "session_locked_exclusive",
+    };
   }
 
   get held(): boolean {

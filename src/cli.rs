@@ -626,7 +626,7 @@ pub enum ConfigCommand {
         /// Lock handoff mode (launcher_held_exclusive or inherited_lock_fd).
         #[arg(long, default_value = "launcher_held_exclusive")]
         handoff_mode: String,
-        /// Child stdin handling (null or keep_open).
+        /// Child stdin handling (null or keep_open; use keep_open for RPC harnesses that exit on stdin EOF).
         #[arg(long, default_value = "null")]
         stdin_mode: String,
         /// Static operator-configured environment variable in KEY=VALUE form (repeatable).

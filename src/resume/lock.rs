@@ -38,35 +38,14 @@ impl WriterLockGuard {
         }
     }
 
-    /// Duplicates the open `flock` file descriptor with `FD_CLOEXEC` cleared so a spawned child
-    /// inherits the kernel `LOCK_EX` open-file-description lock directly across `execve`.
+    /// Returns the raw `flock` file descriptor (kept `FD_CLOEXEC` in the parent) so `pre_exec`
+    /// can clear `FD_CLOEXEC` exclusively inside the spawned child right before `execve`.
     #[cfg(unix)]
-    pub fn dup_inheritable_flock_fd(&self) -> Result<Option<std::os::unix::io::OwnedFd>> {
-        use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    pub fn flock_raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
         match self {
-            Self::Sqlite(_) => Ok(None),
-            Self::Flock(l) => {
-                let raw = unsafe { libc::dup(l.file.as_raw_fd()) };
-                if raw < 0 {
-                    let err = std::io::Error::last_os_error();
-                    return Err(ApiError::new(
-                        ErrorCode::StoreUnreadable,
-                        format!("Failed to duplicate flock fd for child handoff: {}", err),
-                    ));
-                }
-                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
-                let flags = unsafe { libc::fcntl(raw, libc::F_GETFD) };
-                if flags < 0
-                    || unsafe { libc::fcntl(raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0
-                {
-                    let err = std::io::Error::last_os_error();
-                    return Err(ApiError::new(
-                        ErrorCode::StoreUnreadable,
-                        format!("Failed to clear FD_CLOEXEC on inherited flock fd: {}", err),
-                    ));
-                }
-                Ok(Some(owned))
-            }
+            Self::Sqlite(_) => None,
+            Self::Flock(l) => Some(l.file.as_raw_fd()),
         }
     }
 }
@@ -175,6 +154,48 @@ pub fn try_acquire_shared_writer_lock(
         ExclusionMechanism::FlockContinuous => {
             let path = paths.writer_lock_path(exclusion_key, "flock");
             try_acquire_flock(&path, false).map(|opt| opt.map(WriterLockGuard::Flock))
+        }
+    }
+}
+
+/// Server-side verification that an exclusive kernel writer lock is genuinely held on the
+/// primary lock file for `(exclusion_key, mechanism)`.
+///
+/// Attempts a non-blocking `SHARED` probe: if `SHARED` succeeds, no exclusive lock is held
+/// (either the lock is free or only live `SHARED` views hold it), so we release the probe and
+/// return `Ok(false)`. If `SHARED` fails with `SQLITE_BUSY`/`EWOULDBLOCK`, an exclusive lock
+/// is genuinely active and we return `Ok(true)`.
+pub fn verify_exclusive_writer_lock_held(
+    paths: &ProfilePaths,
+    exclusion_key: &str,
+    mechanism: ExclusionMechanism,
+) -> Result<bool> {
+    match mechanism {
+        ExclusionMechanism::SqliteDeleteSharedExclusive => {
+            let path = paths.writer_lock_path(exclusion_key, "sqlite3");
+            if !path.exists() {
+                return Ok(false);
+            }
+            match try_acquire_sqlite_shared(&path)? {
+                Some(guard) => {
+                    drop(guard);
+                    Ok(false)
+                }
+                None => Ok(true),
+            }
+        }
+        ExclusionMechanism::FlockContinuous => {
+            let path = paths.writer_lock_path(exclusion_key, "flock");
+            if !path.exists() {
+                return Ok(false);
+            }
+            match try_acquire_flock(&path, false)? {
+                Some(guard) => {
+                    drop(guard);
+                    Ok(false)
+                }
+                None => Ok(true),
+            }
         }
     }
 }
