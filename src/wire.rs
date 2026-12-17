@@ -6,12 +6,15 @@ use crate::config::CallerContext;
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::model::{
-    DEFAULT_INBOX_LIMIT, EventInput, MAX_ACK_BATCH, MAX_INBOX_LIMIT, MAX_SAFE_INT,
-    PROTOCOL_VERSION, Policy, PublishInput, TargetScope,
+    DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
+    ExpireSpec, MAX_ACK_BATCH, MAX_INBOX_LIMIT, MAX_SAFE_INT, MAX_TIMER_LIST_LIMIT,
+    PROTOCOL_VERSION, Policy, PublishInput, ScheduleSpec, ScheduleTimerInput, SessionRef,
+    TargetScope, TimerPayloadInput, TimerState,
 };
 use crate::paths::ProfilePaths;
 use crate::store::{self, InboxQuery};
-use crate::validate::{sanitize_for_display, validate_wake_profile};
+use crate::timers::{self, TimerListQuery};
+use crate::validate::{FORBIDDEN_COMMAND_FIELDS, sanitize_for_display, validate_wake_profile};
 
 /// Executes a single `cli_direct` v1 JSON wire frame against `expected_paths` using locally
 /// grounded `caller` authority and clock `now`.
@@ -229,6 +232,86 @@ fn dispatch_inner(
             let resp = store::ack(paths, caller, expected, consumer_id, &delivery_ids, now)?;
             to_value(resp)
         }
+        "timers.schedule" => {
+            let input = parse_schedule_timer_input(obj)?;
+            let resp = timers::schedule(paths, caller, &input, now)?;
+            to_value(resp)
+        }
+        "timers.list" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "consumer_id",
+                    "state",
+                    "include_settled",
+                    "limit",
+                ],
+            )?;
+            let consumer_id = optional_str(obj, "consumer_id")?.map(str::to_string);
+            let state = match optional_str(obj, "state")? {
+                Some(s) => Some(TimerState::from_str(s)?),
+                None => None,
+            };
+            let include_settled = optional_bool(obj, "include_settled")?.unwrap_or(false);
+            let limit = match optional_u64(obj, "limit")? {
+                Some(n) => {
+                    if n == 0 || n > MAX_TIMER_LIST_LIMIT as u64 {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Field 'limit' must be between 1 and {}.",
+                                MAX_TIMER_LIST_LIMIT
+                            ),
+                        ));
+                    }
+                    n as usize
+                }
+                None => DEFAULT_TIMER_LIST_LIMIT,
+            };
+            let query = TimerListQuery {
+                consumer_id,
+                state,
+                include_settled,
+                limit,
+            };
+            let resp = timers::list(paths, caller, &query)?;
+            to_value(resp)
+        }
+        "timers.show" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "timer_id",
+                    "consumer_id",
+                ],
+            )?;
+            let timer_id = require_str(obj, "timer_id")?;
+            let consumer_id = optional_str(obj, "consumer_id")?;
+            let resp = timers::show(paths, caller, timer_id, consumer_id)?;
+            to_value(resp)
+        }
+        "timers.cancel" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "timer_id",
+                ],
+            )?;
+            let expected = require_str(obj, "expected_store_incarnation_id")?;
+            let timer_id = require_str(obj, "timer_id")?;
+            let resp = timers::cancel(paths, caller, expected, timer_id, now)?;
+            to_value(resp)
+        }
         "events.follow" => Err(ApiError::new(
             ErrorCode::UnsupportedFeature,
             "Operation 'events.follow' requires optional push-hint support not enabled in direct CLI mode; use 'events.snapshot'.",
@@ -236,11 +319,230 @@ fn dispatch_inner(
         other => Err(ApiError::new(
             ErrorCode::UnsupportedFeature,
             format!(
-                "Operation '{}' is not enabled in AW-08 direct CLI inbox mode.",
+                "Operation '{}' is not enabled in direct CLI mode.",
                 sanitize_for_display(other)
             ),
         )),
     }
+}
+
+pub fn parse_schedule_timer_input(obj: &Map<String, Value>) -> Result<ScheduleTimerInput> {
+    reject_forbidden_command_fields(obj)?;
+    reject_unknown_fields(
+        obj,
+        &[
+            "protocol_version",
+            "op",
+            "wake_profile",
+            "request_id",
+            "consumer_id",
+            "pinned_session_ref",
+            "schedule_spec",
+            "grace_seconds",
+            "expires_at",
+            "expire_after_seconds",
+            "allow_late_open_wake",
+            "policy",
+            "payload",
+        ],
+    )?;
+
+    let request_id = require_str(obj, "request_id")?.to_string();
+    let consumer_id = require_str(obj, "consumer_id")?.to_string();
+    let pinned_session_ref = parse_optional_session_ref_val(obj.get("pinned_session_ref"))?;
+
+    let spec_obj = obj
+        .get("schedule_spec")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidDeadline,
+                "Missing or non-object required field 'schedule_spec'.",
+            )
+        })?;
+    let schedule_spec = parse_schedule_spec(spec_obj)?;
+
+    let grace_seconds = match obj.get("grace_seconds") {
+        None | Some(Value::Null) => DEFAULT_TIMER_GRACE_SECONDS,
+        Some(v) => parse_deadline_i64(v, "grace_seconds")?,
+    };
+
+    let has_expires_at = matches!(obj.get("expires_at"), Some(v) if !v.is_null());
+    let has_expire_after = matches!(obj.get("expire_after_seconds"), Some(v) if !v.is_null());
+    if has_expires_at && has_expire_after {
+        return Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            "Specify at most one of 'expires_at' or 'expire_after_seconds'.",
+        ));
+    }
+    let expire_spec = if has_expires_at {
+        let s = obj
+            .get("expires_at")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidDeadline,
+                    "Field 'expires_at' must be an RFC 3339 string with explicit offset.",
+                )
+            })?;
+        ExpireSpec::Absolute(s.to_string())
+    } else if has_expire_after {
+        let secs = parse_deadline_i64(
+            obj.get("expire_after_seconds").unwrap(),
+            "expire_after_seconds",
+        )?;
+        ExpireSpec::RelativeSeconds(secs)
+    } else {
+        ExpireSpec::None
+    };
+
+    let allow_late_open_wake = optional_bool(obj, "allow_late_open_wake")?.unwrap_or(false);
+    let policy_str = require_str(obj, "policy")?;
+    let requested_policy = Policy::from_str(policy_str)?;
+
+    let payload_obj = obj
+        .get("payload")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Missing or non-object required field 'payload'.",
+            )
+        })?;
+    let payload = parse_timer_payload_input(payload_obj)?;
+
+    Ok(ScheduleTimerInput {
+        request_id,
+        consumer_id,
+        pinned_session_ref,
+        schedule_spec,
+        grace_seconds,
+        expire_spec,
+        allow_late_open_wake,
+        requested_policy,
+        payload,
+    })
+}
+
+pub fn parse_timer_payload_input(obj: &Map<String, Value>) -> Result<TimerPayloadInput> {
+    reject_forbidden_command_fields(obj)?;
+    reject_unknown_fields(obj, &["kind", "subject_ref", "summary", "details"])?;
+    let kind = require_str(obj, "kind")?.to_string();
+    let subject_ref = require_str(obj, "subject_ref")?.to_string();
+    let summary = require_str(obj, "summary")?.to_string();
+    let details = match obj.get("details") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => {
+            reject_forbidden_command_fields(m)?;
+            m.clone()
+        }
+        Some(_) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Field 'payload.details' must be a JSON object when provided.",
+            ));
+        }
+    };
+    Ok(TimerPayloadInput {
+        kind,
+        subject_ref,
+        summary,
+        details,
+    })
+}
+
+pub fn parse_schedule_spec(obj: &Map<String, Value>) -> Result<ScheduleSpec> {
+    let kind = obj.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidDeadline,
+            "schedule_spec.kind must be 'relative' or 'absolute'.",
+        )
+    })?;
+    match kind {
+        "relative" => {
+            reject_unknown_fields(obj, &["kind", "delay_seconds"])?;
+            let val = obj.get("delay_seconds").ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidDeadline,
+                    "Missing required integer field 'schedule_spec.delay_seconds'.",
+                )
+            })?;
+            let delay_seconds = parse_deadline_i64(val, "schedule_spec.delay_seconds")?;
+            Ok(ScheduleSpec::Relative { delay_seconds })
+        }
+        "absolute" => {
+            reject_unknown_fields(obj, &["kind", "fire_at"])?;
+            let fire_at = obj.get("fire_at").and_then(|v| v.as_str()).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::InvalidDeadline,
+                    "Missing or non-string required field 'schedule_spec.fire_at'.",
+                )
+            })?;
+            Ok(ScheduleSpec::Absolute {
+                fire_at: fire_at.to_string(),
+            })
+        }
+        other => Err(ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!(
+                "Invalid schedule_spec.kind '{}'; expected 'relative' or 'absolute'.",
+                sanitize_for_display(other)
+            ),
+        )),
+    }
+}
+
+pub fn parse_optional_session_ref_val(val: Option<&Value>) -> Result<Option<SessionRef>> {
+    match val {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(m)) => {
+            reject_unknown_fields(m, &["harness", "host_profile", "session_id"])?;
+            Ok(Some(SessionRef {
+                harness: require_str(m, "harness")?.to_string(),
+                host_profile: require_str(m, "host_profile")?.to_string(),
+                session_id: require_str(m, "session_id")?.to_string(),
+            }))
+        }
+        Some(_) => Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            "Field 'pinned_session_ref' must be an object or null.",
+        )),
+    }
+}
+
+pub fn reject_forbidden_command_fields(obj: &Map<String, Value>) -> Result<()> {
+    for &field in FORBIDDEN_COMMAND_FIELDS {
+        if obj.contains_key(field) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Field '{}' is forbidden: timers never store or execute shell commands.",
+                    field
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn optional_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!("Field '{}' must be a string.", key),
+        )),
+    }
+}
+
+fn parse_deadline_i64(val: &Value, field: &str) -> Result<i64> {
+    val.as_i64().ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidDeadline,
+            format!("Field '{}' must be an integer number of seconds.", field),
+        )
+    })
 }
 
 pub fn parse_event_input(obj: &Map<String, Value>) -> Result<EventInput> {

@@ -156,7 +156,10 @@ fn corrupt_and_future_schema_stores_fail_closed_without_resetting() {
     assert_eq!(err.code, ErrorCode::UnsupportedSchemaVersion);
     let details = err.details.unwrap();
     assert_eq!(details["observed_schema_version"], 99);
-    assert_eq!(details["supported_schema_version"], 1);
+    assert_eq!(
+        details["supported_schema_version"],
+        agent_wake::model::SCHEMA_VERSION
+    );
     assert_eq!(fs::read(&future_paths.db_path).unwrap(), before);
 
     // 3. Schema version 0 empty SQLite DB

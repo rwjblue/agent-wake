@@ -5,6 +5,7 @@
 **Ratified core runtime:** **Rust CLI + SQLite** (per [AW-08](https://github.com/rwjblue/agent-wake/issues/18); Node/TypeScript Wave 1 probes are adapter evidence, not a second core).  
 **Companion artifacts:**
 - Client capability & evidence matrix (synthesized from Wave 1 reports `docs/clients/*.md`): [`docs/capabilities.md`](capabilities.md)
+- Portable one-shot timer scheduler architecture & OS supervision limits: [`docs/scheduler.md`](scheduler.md)
 - Machine-readable wire examples and walkthrough traces: [`fixtures/protocol/`](../fixtures/protocol/README.md)
 
 ---
@@ -16,7 +17,7 @@ To avoid blocking [AW-08](https://github.com/rwjblue/agent-wake/issues/18) on sp
 | Scope | Sections | Freeze Milestone | What Changes Are Allowed Before Freeze |
 | --- | --- | --- | --- |
 | **Frozen — Core Local Inbox Contract** | §§1–2, §4 (direct CLI ownership, canonical publish & idempotency, store incarnation, paging, show, manual ACK, eligibility columns, canonical wire envelope & errors), §7 (local-config authority & untrusted data invariants) | **Frozen for AW-08** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
-| **Provisional — One-Shot Timers & Scheduler** | §6.3 (timer scheduling, idempotent request keys, atomic cancel/fire, downtime/grace, scheduler election) | Freezes in **AW-09** | May refine scheduler process lifecycle and CLI flags without breaking AW-08 schema invariants. |
+| **Frozen — One-Shot Timers & Scheduler** | §6.3 (timer scheduling, idempotent request keys, atomic cancel/fire, downtime/grace, scheduler election) | **Frozen for AW-09** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
 | **Provisional — Live Wake Leases, Confirmation & Recovery** | §§3, 5, 6.1–6.2 (attachments, binding revisions, owner epochs, dispatch fencing, Stop/visibility/reconnect, evidence thresholds, recovery transitions) | Freezes in **AW-10** | May refine adapter RPC framing and optional hint streams while preserving four-plane state separation and per-delivery eligibility. |
 | **Provisional — Closed-Session Resume & Launchers** | §6.4 (continuous single-writer exclusion, bounded launch grants, exact-target pre-spawn checks) | Freezes in **AW-12** | May narrow supported harnesses/modes; never weakens single-writer exclusion or operator-grant requirements. |
 

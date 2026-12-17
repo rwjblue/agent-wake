@@ -39,6 +39,10 @@ pub struct BoundCallerConfig {
     pub policy_ceiling: Policy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ref: Option<SessionRef>,
+    /// Explicitly enabled by the local operator to allow this bound session caller to mint
+    /// bounded single-use `resume_if_closed` timer grants for its own `session_ref` (`docs/protocol.md` §7.3).
+    #[serde(default)]
+    pub allow_resume_grants: bool,
 }
 
 fn default_bound_policy_ceiling() -> Policy {
@@ -186,6 +190,7 @@ pub enum CallerContext {
         producer_namespace: String,
         policy_ceiling: Policy,
         session_ref: Option<SessionRef>,
+        allow_resume_grants: bool,
     },
     /// Internal scheduler path reserved for AW-09 (`agent-wake:scheduler`).
     InternalScheduler,
@@ -240,6 +245,7 @@ impl CallerContext {
             producer_namespace: ns,
             policy_ceiling: b.policy_ceiling,
             session_ref: b.session_ref.clone(),
+            allow_resume_grants: b.allow_resume_grants,
         })
     }
 
@@ -266,6 +272,7 @@ impl CallerContext {
             producer_namespace: ns.to_string(),
             policy_ceiling,
             session_ref,
+            allow_resume_grants: false,
         })
     }
 
@@ -441,6 +448,218 @@ impl CallerContext {
     pub fn authorize_status(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Stable caller principal identifier used for caller-scoped `timers.schedule` `request_id`
+    /// uniqueness and `resume_grants.issuer_principal` attribution.
+    pub fn caller_principal(&self) -> String {
+        match self {
+            Self::LocalOperatorCli { producer_namespace } => {
+                format!("operator:{}", producer_namespace)
+            }
+            Self::RegisteredProducer { name, .. } => format!("producer:{}", name),
+            Self::BoundAgent {
+                consumer_id,
+                producer_namespace,
+                session_ref,
+                ..
+            } => match session_ref {
+                Some(sr) => format!(
+                    "bound:{}:{}:{}/{}/{}",
+                    producer_namespace, consumer_id, sr.harness, sr.host_profile, sr.session_id
+                ),
+                None => format!("bound:{}:{}", producer_namespace, consumer_id),
+            },
+            Self::InternalScheduler => "internal:scheduler".to_string(),
+        }
+    }
+
+    /// Authorizes `timers.schedule` per `docs/protocol.md` §§6.3 & 7.3 and returns
+    /// `(caller_principal, mint_resume_grant)`.
+    pub fn authorize_timer_schedule(
+        &self,
+        consumer_id: &str,
+        pinned_session_ref: Option<&SessionRef>,
+        requested_policy: Policy,
+    ) -> Result<(String, bool)> {
+        match self {
+            Self::RegisteredProducer { name, .. } => {
+                if requested_policy == Policy::ResumeIfClosed {
+                    Err(ApiError::new(
+                        ErrorCode::ResumeUnauthorized,
+                        format!(
+                            "Registered producer '{}' is forbidden from scheduling 'resume_if_closed' timers; only the local operator may authorize closed-session resume.",
+                            sanitize_for_display(name)
+                        ),
+                    ))
+                } else {
+                    Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Registered producer '{}' is not authorized to schedule reminders; producers publish events while operators or bound sessions schedule timers.",
+                            sanitize_for_display(name)
+                        ),
+                    ))
+                }
+            }
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => {
+                if requested_policy == Policy::ResumeIfClosed {
+                    if pinned_session_ref.is_none() {
+                        return Err(ApiError::new(
+                            ErrorCode::ResumeUnsupported,
+                            format!(
+                                "Consumer '{}' has no resumable saved-session address. Use policy 'inbox_only' or schedule with a pinned saved session_ref.",
+                                sanitize_for_display(consumer_id)
+                            ),
+                        ));
+                    }
+                    Ok((self.caller_principal(), true))
+                } else {
+                    Ok((self.caller_principal(), false))
+                }
+            }
+            Self::BoundAgent {
+                consumer_id: bound_consumer,
+                policy_ceiling,
+                session_ref: bound_session,
+                allow_resume_grants,
+                ..
+            } => {
+                if bound_consumer != consumer_id {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound caller is scoped to consumer '{}' and cannot schedule timers for '{}'.",
+                            sanitize_for_display(bound_consumer),
+                            sanitize_for_display(consumer_id)
+                        ),
+                    ));
+                }
+                if let Some(req_sr) = pinned_session_ref {
+                    match bound_session {
+                        Some(bound_sr) if bound_sr == req_sr => {}
+                        _ => {
+                            return Err(ApiError::new(
+                                ErrorCode::SessionMismatch,
+                                "Bound caller cannot schedule a timer pinned to a different saved session_ref.",
+                            ));
+                        }
+                    }
+                }
+                if requested_policy == Policy::ResumeIfClosed {
+                    if !*allow_resume_grants {
+                        return Err(ApiError::new(
+                            ErrorCode::ResumeUnauthorized,
+                            "Bound caller is not authorized to schedule 'resume_if_closed' timers without explicit operator enablement in local config.",
+                        ));
+                    }
+                    if pinned_session_ref.is_none() {
+                        return Err(ApiError::new(
+                            ErrorCode::ResumeUnsupported,
+                            format!(
+                                "Consumer '{}' has no resumable saved-session address. Supply pinned_session_ref or use a non-resume policy.",
+                                sanitize_for_display(consumer_id)
+                            ),
+                        ));
+                    }
+                    return Ok((self.caller_principal(), true));
+                }
+                if requested_policy > *policy_ceiling {
+                    return Err(ApiError::new(
+                        ErrorCode::PolicyCeilingExceeded,
+                        format!(
+                            "Bound caller has local policy ceiling '{}' and cannot schedule '{}'.",
+                            policy_ceiling, requested_policy
+                        ),
+                    ));
+                }
+                Ok((self.caller_principal(), false))
+            }
+        }
+    }
+
+    /// Authorizes read/inspect/list access to timers (`timers.list`, `timers.show`).
+    pub fn authorize_timer_read(
+        &self,
+        requested_consumer: Option<&str>,
+    ) -> Result<TimerAccessScope> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(TimerAccessScope {
+                consumer_filter: requested_consumer.map(str::to_string),
+                visibility: VisibilityScope::OperatorAll,
+            }),
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Registered producer '{}' is not authorized to inspect timers.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent {
+                consumer_id: bound_consumer,
+                session_ref,
+                ..
+            } => {
+                if let Some(req) = requested_consumer
+                    && req != bound_consumer
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound caller is scoped to consumer '{}' and cannot inspect timers for '{}'.",
+                            sanitize_for_display(bound_consumer),
+                            sanitize_for_display(req)
+                        ),
+                    ));
+                }
+                let visibility = match session_ref {
+                    Some(sr) => VisibilityScope::ConsumerOrSession(sr.clone()),
+                    None => VisibilityScope::ConsumerOnly,
+                };
+                Ok(TimerAccessScope {
+                    consumer_filter: Some(bound_consumer.clone()),
+                    visibility,
+                })
+            }
+        }
+    }
+
+    /// Authorizes canceling a timer (`timers.cancel`).
+    pub fn authorize_timer_cancel(&self) -> Result<TimerAccessScope> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(TimerAccessScope {
+                consumer_filter: None,
+                visibility: VisibilityScope::OperatorAll,
+            }),
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Registered producer '{}' is forbidden from canceling timers.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent {
+                consumer_id: bound_consumer,
+                session_ref,
+                ..
+            } => {
+                let visibility = match session_ref {
+                    Some(sr) => VisibilityScope::ConsumerOrSession(sr.clone()),
+                    None => VisibilityScope::ConsumerOnly,
+                };
+                Ok(TimerAccessScope {
+                    consumer_filter: Some(bound_consumer.clone()),
+                    visibility,
+                })
+            }
+        }
+    }
+}
+
+/// Access scope for listing, inspecting, or canceling timers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerAccessScope {
+    pub consumer_filter: Option<String>,
+    pub visibility: VisibilityScope,
 }
 
 /// Controls read and ACK visibility for `target_kind: "session"` deliveries (`docs/protocol.md` §§2.3, 4.3).
