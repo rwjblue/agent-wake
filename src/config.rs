@@ -459,27 +459,34 @@ impl CallerContext {
         Ok(())
     }
 
-    /// Stable caller principal identifier used for caller-scoped `timers.schedule` `request_id`
-    /// uniqueness and `resume_grants.issuer_principal` attribution.
+    /// Stable, injective caller principal identifier used for caller-scoped `timers.schedule`
+    /// `request_id` uniqueness, bound-caller cancel ownership, and `resume_grants.issuer_principal`.
     pub fn caller_principal(&self) -> String {
         match self {
             Self::LocalOperatorCli { producer_namespace } => {
-                format!("operator:{}", producer_namespace)
+                serde_json::to_string(&("operator", producer_namespace))
+                    .expect("caller principal tuple serialization cannot fail")
             }
-            Self::RegisteredProducer { name, .. } => format!("producer:{}", name),
+            Self::RegisteredProducer { name, .. } => serde_json::to_string(&("producer", name))
+                .expect("caller principal tuple serialization cannot fail"),
             Self::BoundAgent {
                 consumer_id,
                 producer_namespace,
                 session_ref,
                 ..
             } => match session_ref {
-                Some(sr) => format!(
-                    "bound:{}:{}:{}/{}/{}",
-                    producer_namespace, consumer_id, sr.harness, sr.host_profile, sr.session_id
-                ),
-                None => format!("bound:{}:{}", producer_namespace, consumer_id),
+                Some(sr) => serde_json::to_string(&(
+                    "bound",
+                    producer_namespace,
+                    consumer_id,
+                    (&sr.harness, &sr.host_profile, &sr.session_id),
+                ))
+                .expect("caller principal tuple serialization cannot fail"),
+                None => serde_json::to_string(&("bound", producer_namespace, consumer_id))
+                    .expect("caller principal tuple serialization cannot fail"),
             },
-            Self::InternalScheduler => "internal:scheduler".to_string(),
+            Self::InternalScheduler => serde_json::to_string(&("internal", "scheduler"))
+                .expect("caller principal tuple serialization cannot fail"),
         }
     }
 

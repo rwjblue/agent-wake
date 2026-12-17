@@ -1524,6 +1524,71 @@ fn review_fixes_wire_auto_pin_policy_ceiling_cancel_scoping_and_paging() {
     // bound_a CAN cancel the consumer-wide timer it scheduled itself.
     timers::cancel(&paths, &bound_a, &inc, &wide_tid, t0 + Duration::seconds(5)).unwrap();
 
+    // Codex #3 (4955579991): slash/colon characters inside bound session_ref components must not
+    // collide principals, request_id scopes, or consumer-wide cancel ownership.
+    let slash_1 = CallerContext::bound_direct(
+        "pi:shared",
+        Some(SessionRef {
+            harness: "pi".into(),
+            host_profile: "work/a".into(),
+            session_id: "b".into(),
+        }),
+        Some("ns"),
+        Policy::WakeIfOpen,
+    )
+    .unwrap();
+    let slash_2 = CallerContext::bound_direct(
+        "pi:shared",
+        Some(SessionRef {
+            harness: "pi".into(),
+            host_profile: "work".into(),
+            session_id: "a/b".into(),
+        }),
+        Some("ns"),
+        Policy::WakeIfOpen,
+    )
+    .unwrap();
+    assert_ne!(slash_1.caller_principal(), slash_2.caller_principal());
+    let s1_wide = timers::schedule(
+        &paths,
+        &slash_1,
+        &sample_timer_input(
+            "shared-req-id",
+            "pi:shared",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 120 },
+            Policy::WakeIfOpen,
+        ),
+        t0,
+    )
+    .unwrap();
+    let s2_wide = timers::schedule(
+        &paths,
+        &slash_2,
+        &sample_timer_input(
+            "shared-req-id",
+            "pi:shared",
+            None,
+            ScheduleSpec::Relative { delay_seconds: 240 },
+            Policy::WakeIfOpen,
+        ),
+        t0,
+    )
+    .unwrap();
+    assert_ne!(s1_wide.timer_id, s2_wide.timer_id);
+    assert_eq!(
+        timers::cancel(
+            &paths,
+            &slash_2,
+            &inc,
+            &s1_wide.timer_id,
+            t0 + Duration::seconds(5)
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ConsumerUnauthorized
+    );
+
     // Opus #10: allow_resume_grants: true with policy_ceiling < wake_if_open is rejected.
     let mut bad_cfg = ProfileConfig::default();
     bad_cfg.bound_callers.insert(
