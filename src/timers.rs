@@ -8,15 +8,15 @@ use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::{canonicalize_jcs, sha256_hex};
 use crate::model::{
     CancelTimerResponse, DEFAULT_TIMER_LIST_LIMIT, DaemonPhase, ExpireSpec, MAX_REQUEST_BYTES,
-    MAX_TIMER_LIST_LIMIT, PROTOCOL_VERSION, Policy, ResumeGrantState, ScheduleSpec,
+    MAX_TIMER_LIST_LIMIT, PROTOCOL_VERSION, Policy, ResumeGrantState, SCHEMA_VERSION, ScheduleSpec,
     ScheduleTimerInput, ScheduleTimerResponse, SessionRef, StoreHealth, TargetKind, TimerDetail,
     TimerListResponse, TimerShowResponse, TimerState, TimerSummary, UPDATING_RETRY_AFTER_MS,
 };
 use crate::paths::{ProfilePaths, ReadLockState, path_exists_checked};
 use crate::store::{
-    ensure_writable_store, format_utc_rfc3339, format_utc_rfc3339_ms, generate_prefixed_id,
-    map_sqlite_err, migrate_existing_store_to_latest_if_needed, open_existing_rw_checked,
-    open_readonly_checked, tighten_db_sidecar_perms, truncate_to_millis,
+    format_utc_rfc3339, format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err,
+    migrate_store_under_exclusive_lock, open_existing_rw_checked, open_readonly_checked,
+    open_writable_latest_rw, tighten_db_sidecar_perms, truncate_to_millis,
 };
 use crate::validate::{
     sanitize_for_display, validate_consumer_id, validate_deadline_rfc3339, validate_kind,
@@ -227,10 +227,7 @@ pub fn schedule(
         ));
     }
 
-    ensure_writable_store(paths, now)?;
-
-    let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared_lock, mut conn, _meta) = open_writable_latest_rw(paths, now)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "timers.schedule begin immediate"))?;
@@ -870,37 +867,48 @@ pub fn cancel(
         })));
     }
 
-    // Verify store_incarnation_id read-only before running any v1->v2 migration so a mismatched
-    // cancel never mutates a v1 store on disk.
-    {
-        let _shared = paths.acquire_shared_migrate_lock()?;
-        let (_ro_conn, ro_meta) = open_readonly_checked(&paths.db_path, false)?;
-        if ro_meta.store_incarnation_id != expected_store_incarnation_id {
-            return Err(ApiError::new(
-                ErrorCode::StoreIdentityMismatch,
-                format!(
-                    "Expected store incarnation '{}' does not match active store '{}'. Re-snapshot and rebaseline before mutating.",
-                    sanitize_for_display(expected_store_incarnation_id),
-                    sanitize_for_display(&ro_meta.store_incarnation_id),
-                ),
-            )
-            .with_details(serde_json::json!({
-                "expected_store_incarnation_id": expected_store_incarnation_id,
-                "actual_store_incarnation_id": ro_meta.store_incarnation_id,
-            })));
+    // Verify store_incarnation_id and schema_version on a single shared-lock RW open before any
+    // migration so a mismatched cancel never mutates a v1/v2 store on disk and already-v3 stores
+    // pay only 1 flock + 1 SQLite open.
+    let (_shared_lock, mut conn) = {
+        let fast = {
+            let shared = paths.acquire_shared_migrate_lock()?;
+            let (conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+            if meta.store_incarnation_id != expected_store_incarnation_id {
+                return Err(ApiError::new(
+                    ErrorCode::StoreIdentityMismatch,
+                    format!(
+                        "Expected store incarnation '{}' does not match active store '{}'. Re-snapshot and rebaseline before mutating.",
+                        sanitize_for_display(expected_store_incarnation_id),
+                        sanitize_for_display(&meta.store_incarnation_id),
+                    ),
+                )
+                .with_details(serde_json::json!({
+                    "expected_store_incarnation_id": expected_store_incarnation_id,
+                    "actual_store_incarnation_id": meta.store_incarnation_id,
+                })));
+            }
+            if meta.schema_version < 2 {
+                return Err(ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Timer '{}' not found.", sanitize_for_display(timer_id)),
+                ));
+            }
+            if meta.schema_version >= SCHEMA_VERSION {
+                Some((shared, conn))
+            } else {
+                None
+            }
+        };
+        if let Some(pair) = fast {
+            pair
+        } else {
+            migrate_store_under_exclusive_lock(paths)?;
+            let shared = paths.acquire_shared_migrate_lock()?;
+            let (conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+            (shared, conn)
         }
-        if ro_meta.schema_version < 2 {
-            return Err(ApiError::new(
-                ErrorCode::NotFound,
-                format!("Timer '{}' not found.", sanitize_for_display(timer_id)),
-            ));
-        }
-    }
-
-    migrate_existing_store_to_latest_if_needed(paths)?;
-
-    let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    };
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "timers.cancel begin immediate"))?;

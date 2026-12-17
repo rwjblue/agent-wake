@@ -3822,3 +3822,196 @@ fn codex_p1_adapter_revalidates_durable_stop_and_lease_guards_before_host_submit
     )
     .unwrap();
 }
+
+#[test]
+fn p0_long_host_profile_surface_policy_and_post_await_headless_guard() {
+    let tmp = TempDir::new().unwrap();
+    let paths = make_paths(&tmp);
+    let clock = FakeClock::new(t0());
+    let op = CallerContext::local_operator(Some("op")).unwrap();
+    let consumer = "fake:p0-hardening";
+
+    // 1. WakeSurfacePolicyConfig.host_profile accepts up to 256 bytes (matching SessionRef)
+    // and still rejects 257 bytes.
+    let long_profile = "/Users/alice/workspace/clients/opencode/custom-profiles/workstation-primary/opencode-session-store.sqlite3";
+    assert!(long_profile.len() > 64 && long_profile.len() <= 256);
+
+    let mut cfg = agent_wake::config::ProfileConfig::default();
+    cfg.wake_surface_policies
+        .push(agent_wake::config::WakeSurfacePolicyConfig {
+            harness: "fake-host".to_string(),
+            host_profile: long_profile.to_string(),
+            surface_mode: "interactive_tui".to_string(),
+            allow_wake_without_draft_guard: true,
+            allow_headless_owned: false,
+        });
+    cfg.wake_surface_policies
+        .push(agent_wake::config::WakeSurfacePolicyConfig {
+            harness: "fake-host".to_string(),
+            host_profile: "x".repeat(256),
+            surface_mode: "interactive_tui".to_string(),
+            allow_wake_without_draft_guard: false,
+            allow_headless_owned: false,
+        });
+    cfg.save_private(&paths).unwrap();
+
+    let mut too_long_cfg = agent_wake::config::ProfileConfig::default();
+    too_long_cfg
+        .wake_surface_policies
+        .push(agent_wake::config::WakeSurfacePolicyConfig {
+            harness: "fake-host".to_string(),
+            host_profile: "x".repeat(257),
+            surface_mode: "interactive_tui".to_string(),
+            allow_wake_without_draft_guard: false,
+            allow_headless_owned: false,
+        });
+    assert_eq!(
+        too_long_cfg.validate().unwrap_err().code,
+        ErrorCode::InvalidPayload
+    );
+
+    // Attach a draft-blind host with the > 64-byte host_profile and verify the policy takes effect.
+    let sr = SessionRef {
+        harness: "fake-host".to_string(),
+        host_profile: long_profile.to_string(),
+        session_id: "sess-long-profile".to_string(),
+    };
+    let mut host = FakeHost::ready(&sr.session_id);
+    host.capabilities.draft_detection = false;
+    let (mut adapter, _) = WakeAdapter::attach(
+        paths.clone(),
+        op.clone(),
+        sr.clone(),
+        vec![consumer.to_string()],
+        host,
+        clock.clone(),
+        AttachMode::OrdinaryReopen,
+        None,
+        None,
+        Some(60),
+    )
+    .unwrap();
+
+    let d1 = publish_event(
+        &paths,
+        consumer,
+        "p0-long-profile-1",
+        "wake with >64-byte host_profile policy",
+        TargetScope::Consumer,
+        None,
+        clock.now(),
+    );
+    assert!(matches!(
+        adapter.try_wake(consumer, None, None).unwrap(),
+        AdapterWakeResult::ConfirmedAndSettled { .. }
+    ));
+    assert_eq!(adapter.host.submissions.len(), 1);
+    store::ack(
+        &paths,
+        &op,
+        &adapter.store_incarnation_id,
+        consumer,
+        &[d1],
+        clock.now(),
+    )
+    .unwrap();
+
+    // 2. Post-await revalidation must reject a mid-flight transition to SurfaceVisibility::HeadlessOwned
+    // when allow_headless_owned is false, releasing unsent without calling submit_wake.
+    let d2 = publish_event(
+        &paths,
+        consumer,
+        "p0-headless-guard-1",
+        "mid-flight transition to headless_owned",
+        TargetScope::Consumer,
+        None,
+        clock.now(),
+    );
+    adapter.host.post_mark_visibility_override = Some(SurfaceVisibility::HeadlessOwned);
+    let res = adapter.try_wake(consumer, None, None).unwrap();
+    assert_eq!(
+        res,
+        AdapterWakeResult::ReleasedUnsent {
+            attempt_id: match &res {
+                AdapterWakeResult::ReleasedUnsent { attempt_id, .. } => attempt_id.clone(),
+                other => panic!("expected ReleasedUnsent, got {:?}", other),
+            },
+            reason: "surface_headless_owned_unconfigured".to_string(),
+            delivery_ids: vec![d2],
+        }
+    );
+    assert_eq!(
+        adapter.host.submissions.len(),
+        1,
+        "must not submit wake after mid-flight transition to HeadlessOwned when allow_headless_owned is false"
+    );
+    let shown = store::show(&paths, &op, consumer, d2)
+        .unwrap()
+        .delivery
+        .unwrap();
+    assert_eq!(shown.wake_status, WakeStatus::Pending);
+
+    // 3. Once allow_headless_owned is explicitly enabled for this surface, the same mid-flight
+    // transition to HeadlessOwned is permitted and reaches submit_wake.
+    let mut cfg_allow =
+        agent_wake::config::ProfileConfig::load_optional(&paths.config_path).unwrap();
+    for p in &mut cfg_allow.wake_surface_policies {
+        if p.host_profile == long_profile {
+            p.allow_headless_owned = true;
+        }
+    }
+    cfg_allow.save_private(&paths).unwrap();
+    adapter.host.snapshot.surface_visibility = SurfaceVisibility::ActiveView;
+    adapter.host.post_mark_visibility_override = Some(SurfaceVisibility::HeadlessOwned);
+    assert!(matches!(
+        adapter.try_wake(consumer, None, None).unwrap(),
+        AdapterWakeResult::ConfirmedAndSettled { .. }
+    ));
+    assert_eq!(adapter.host.submissions.len(), 2);
+
+    // 4. Mismatched incarnation on a v2 store in wake/session open path fails closed without
+    // mutating user_version (preserving non-mutating check under single-open fast path).
+    let tmp_v2 = TempDir::new().unwrap();
+    let paths_v2 = ProfilePaths::resolve(Some(tmp_v2.path()), "v2only").unwrap();
+    paths_v2.ensure_private_dirs().unwrap();
+    {
+        let conn = rusqlite::Connection::open(&paths_v2.db_path).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE store_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    schema_version INTEGER NOT NULL,
+    store_incarnation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    dedupe_retained_since TEXT NOT NULL
+);
+INSERT INTO store_meta VALUES (1, 2, 'store_v2_untouched', '2026-12-16T12:00:00Z', '2026-11-16T12:00:00Z');
+PRAGMA user_version = 2;
+"#,
+        )
+        .unwrap();
+    }
+    let err = session_heartbeat(
+        &paths_v2,
+        &op,
+        &SessionHeartbeatRequest {
+            expected_store_incarnation_id: "store_wrong".to_string(),
+            attachment_id: "att_missing".to_string(),
+            binding_revision: 1,
+            owner_epoch: 1,
+            local_readiness: None,
+            guard_reason: None,
+            surface_visibility: None,
+            request_ownership: false,
+            lease_ttl_seconds: None,
+        },
+        clock.now(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StoreIdentityMismatch);
+    let conn = rusqlite::Connection::open(&paths_v2.db_path).unwrap();
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 2, "mismatched wake op must not migrate v2 store to v3");
+}

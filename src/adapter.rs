@@ -149,6 +149,7 @@ pub struct FakeHost {
     pub next_outcome: HostSubmitOutcome,
     pub post_mark_readiness_override: Option<(LocalReadiness, Option<String>)>,
     pub post_mark_session_id_override: Option<String>,
+    pub post_mark_visibility_override: Option<SurfaceVisibility>,
     pub crash_after_mark_dispatching: bool,
     pub fail_next_submit: bool,
     pub submissions: Vec<HostSubmission>,
@@ -176,6 +177,7 @@ impl FakeHost {
             },
             post_mark_readiness_override: None,
             post_mark_session_id_override: None,
+            post_mark_visibility_override: None,
             crash_after_mark_dispatching: false,
             fail_next_submit: false,
             submissions: Vec::new(),
@@ -204,6 +206,9 @@ impl WakeHost for FakeHost {
         }
         if let Some(new_sid) = self.post_mark_session_id_override.take() {
             self.snapshot.session_id = new_sid;
+        }
+        if let Some(new_vis) = self.post_mark_visibility_override.take() {
+            self.snapshot.surface_visibility = new_vis;
         }
         if self.crash_after_mark_dispatching {
             return Err(ApiError::new(
@@ -576,8 +581,11 @@ impl<H: WakeHost, C: Clock> WakeAdapter<H, C> {
             .as_ref()
             .is_some_and(|p| p.allow_wake_without_draft_guard);
         let post_allow_headless = post_policy.as_ref().is_some_and(|p| p.allow_headless_owned);
-        let post_visibility_ok = post.surface_visibility.is_wake_eligible()
-            || (post.surface_visibility == SurfaceVisibility::HeadlessOwned && post_allow_headless);
+        let post_visibility_ok = match post.surface_visibility {
+            SurfaceVisibility::ActiveView => true,
+            SurfaceVisibility::HeadlessOwned => post_allow_headless,
+            SurfaceVisibility::BackgroundTab | SurfaceVisibility::ServerOnly => false,
+        };
         let post_readiness_ok = post.local_readiness == LocalReadiness::Ready
             || (post.local_readiness == LocalReadiness::DraftUnknown && post_allow_draft_blind);
         let invalid_reason = if post.session_id != self.session_ref.session_id {
@@ -585,7 +593,13 @@ impl<H: WakeHost, C: Clock> WakeAdapter<H, C> {
         } else if post.user_stopped {
             Some("user_stopped_mid_flight".to_string())
         } else if !post_visibility_ok {
-            Some(format!("surface_{}", post.surface_visibility.as_str()))
+            Some(
+                if post.surface_visibility == SurfaceVisibility::HeadlessOwned {
+                    "surface_headless_owned_unconfigured".to_string()
+                } else {
+                    format!("surface_{}", post.surface_visibility.as_str())
+                },
+            )
         } else if !post_readiness_ok {
             Some(
                 post.guard_reason

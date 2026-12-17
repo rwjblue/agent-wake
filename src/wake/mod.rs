@@ -14,17 +14,18 @@ pub use leases::{
 };
 
 use chrono::{DateTime, Utc};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::str::FromStr;
 
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{
-    AttemptState, Capabilities, LocalReadiness, SessionRef, SurfaceVisibility, WakeStatus,
+    AttemptState, Capabilities, LocalReadiness, SCHEMA_VERSION, SessionRef, SurfaceVisibility,
+    WakeStatus,
 };
-use crate::paths::{ProfilePaths, path_exists_checked};
+use crate::paths::{FileLockGuard, ProfilePaths, path_exists_checked};
 use crate::store::{
-    format_utc_rfc3339_ms, map_sqlite_err, migrate_existing_store_to_latest_if_needed,
-    open_readonly_checked, truncate_to_millis,
+    StoreMeta, format_utc_rfc3339_ms, map_sqlite_err, migrate_store_under_exclusive_lock,
+    open_existing_rw_checked, truncate_to_millis,
 };
 use crate::validate::sanitize_for_display;
 
@@ -43,12 +44,12 @@ pub(crate) struct AttachmentRow {
 }
 
 /// Ensures an existing profile store exists, matches `expected_store_incarnation_id`, and is
-/// migrated to schema v3 before running any `session.*` or `wake.*` write operation.
-/// Verifies incarnation read-only first so a mismatched call never migrates a v1/v2 store on disk.
-pub(crate) fn prepare_existing_v3_store(
+/// opened read-write at schema v3 under a single shared `migrate.lock` cycle on the common path.
+/// Verifies incarnation before running any migration so a mismatched call never mutates a v1/v2 store.
+pub(crate) fn open_existing_v3_rw(
     paths: &ProfilePaths,
     expected_store_incarnation_id: &str,
-) -> Result<()> {
+) -> Result<(FileLockGuard, Connection, StoreMeta)> {
     if !path_exists_checked(&paths.db_path)? {
         return Err(ApiError::new(
             ErrorCode::StoreIdentityMismatch,
@@ -63,24 +64,44 @@ pub(crate) fn prepare_existing_v3_store(
         })));
     }
     {
-        let _shared = paths.acquire_shared_migrate_lock()?;
-        let (_ro_conn, ro_meta) = open_readonly_checked(&paths.db_path, false)?;
-        if ro_meta.store_incarnation_id != expected_store_incarnation_id {
+        let shared = paths.acquire_shared_migrate_lock()?;
+        let (conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+        if meta.store_incarnation_id != expected_store_incarnation_id {
             return Err(ApiError::new(
                 ErrorCode::StoreIdentityMismatch,
                 format!(
                     "Expected store incarnation '{}' does not match active store '{}'. Re-snapshot and rebaseline before mutating.",
                     sanitize_for_display(expected_store_incarnation_id),
-                    sanitize_for_display(&ro_meta.store_incarnation_id),
+                    sanitize_for_display(&meta.store_incarnation_id),
                 ),
             )
             .with_details(serde_json::json!({
                 "expected_store_incarnation_id": expected_store_incarnation_id,
-                "actual_store_incarnation_id": ro_meta.store_incarnation_id,
+                "actual_store_incarnation_id": meta.store_incarnation_id,
             })));
         }
+        if meta.schema_version >= SCHEMA_VERSION {
+            return Ok((shared, conn, meta));
+        }
     }
-    migrate_existing_store_to_latest_if_needed(paths)
+    migrate_store_under_exclusive_lock(paths)?;
+    let shared = paths.acquire_shared_migrate_lock()?;
+    let (conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    if meta.store_incarnation_id != expected_store_incarnation_id {
+        return Err(ApiError::new(
+            ErrorCode::StoreIdentityMismatch,
+            format!(
+                "Expected store incarnation '{}' does not match active store '{}'. Re-snapshot and rebaseline before mutating.",
+                sanitize_for_display(expected_store_incarnation_id),
+                sanitize_for_display(&meta.store_incarnation_id),
+            ),
+        )
+        .with_details(serde_json::json!({
+            "expected_store_incarnation_id": expected_store_incarnation_id,
+            "actual_store_incarnation_id": meta.store_incarnation_id,
+        })));
+    }
+    Ok((shared, conn, meta))
 }
 
 #[derive(Debug, Clone)]

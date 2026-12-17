@@ -18,7 +18,8 @@ use crate::model::{
     StoreHealth, TargetKind, TargetScope, UPDATING_RETRY_AFTER_MS, WakeStatus,
 };
 use crate::paths::{
-    ProfilePaths, ReadLockState, open_private_rw, path_exists_checked, set_file_private_perms,
+    FileLockGuard, ProfilePaths, ReadLockState, open_private_rw, path_exists_checked,
+    set_file_private_perms,
 };
 use crate::validate::{
     validate_consumer_id, validate_idempotency_key, validate_kind, validate_occurred_at,
@@ -476,12 +477,16 @@ pub(crate) fn open_existing_rw_checked(
 fn configure_rw_connection(conn: &Connection) -> Result<()> {
     conn.busy_timeout(StdDuration::from_millis(BUSY_TIMEOUT_MS))
         .map_err(|e| map_sqlite_err(e, "busy_timeout"))?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(|e| map_sqlite_err(e, "journal_mode=WAL"))?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(|e| map_sqlite_err(e, "synchronous=FULL"))?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|e| map_sqlite_err(e, "foreign_keys=ON"))?;
+    Ok(())
+}
+
+fn enable_wal_mode(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| map_sqlite_err(e, "journal_mode=WAL"))?;
     Ok(())
 }
 
@@ -639,37 +644,48 @@ fn apply_migrations_to_current_on_conn(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Migrates an existing v1/v2 store to `SCHEMA_VERSION` (`3`) under exclusive `migrate.lock` on
-/// write paths only. Preserves `store_incarnation_id` and all existing deliveries/cursors/receipts/timers.
-pub(crate) fn migrate_existing_store_to_latest_if_needed(paths: &ProfilePaths) -> Result<()> {
-    if !path_exists_checked(&paths.db_path)? {
-        return Ok(());
-    }
-    let needs_migration = {
-        let _shared = paths.acquire_shared_migrate_lock()?;
-        let (_conn, meta) = open_readonly_checked(&paths.db_path, false)?;
-        meta.schema_version < SCHEMA_VERSION
-    };
-    if !needs_migration {
-        return Ok(());
-    }
+/// Migrates an existing v1/v2 store to `SCHEMA_VERSION` (`3`) under exclusive `migrate.lock`.
+/// Preserves `store_incarnation_id` and all existing deliveries/cursors/receipts/timers.
+pub(crate) fn migrate_store_under_exclusive_lock(paths: &ProfilePaths) -> Result<()> {
     let _exclusive = paths.acquire_exclusive_migrate_lock()?;
     let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
     if meta.schema_version < SCHEMA_VERSION {
+        enable_wal_mode(&conn)?;
         apply_migrations_to_current_on_conn(&mut conn)?;
         tighten_db_sidecar_perms(&paths.db_path)?;
     }
     Ok(())
 }
 
-/// Ensures the profile store exists and is at `SCHEMA_VERSION` (`3`), initializing or migrating
-/// under `migrate.lock` as needed. Write/init paths only.
-pub(crate) fn ensure_writable_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<()> {
+/// Opens an existing profile store read-write at `SCHEMA_VERSION` (`3`) under a single shared
+/// `migrate.lock` cycle on the common (already-v3) path, falling back to exclusive migration
+/// only when `schema_version < SCHEMA_VERSION`.
+pub(crate) fn open_existing_latest_rw(
+    paths: &ProfilePaths,
+) -> Result<(FileLockGuard, Connection, StoreMeta)> {
+    {
+        let shared = paths.acquire_shared_migrate_lock()?;
+        let (conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+        if meta.schema_version >= SCHEMA_VERSION {
+            return Ok((shared, conn, meta));
+        }
+    }
+    migrate_store_under_exclusive_lock(paths)?;
+    let shared = paths.acquire_shared_migrate_lock()?;
+    let (conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    Ok((shared, conn, meta))
+}
+
+/// Ensures the profile store exists and opens it read-write at `SCHEMA_VERSION` (`3`) under a
+/// single shared `migrate.lock` cycle on the common (already-v3) path. Write/init paths only.
+pub(crate) fn open_writable_latest_rw(
+    paths: &ProfilePaths,
+    now: DateTime<Utc>,
+) -> Result<(FileLockGuard, Connection, StoreMeta)> {
     if !path_exists_checked(&paths.db_path)? {
         init_store(paths, now)?;
-        return Ok(());
     }
-    migrate_existing_store_to_latest_if_needed(paths)
+    open_existing_latest_rw(paths)
 }
 
 /// Explicitly initializes a profile's private SQLite inbox store under `migrate.lock`.
@@ -680,6 +696,7 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
     let _guard = paths.acquire_exclusive_migrate_lock()?;
     if path_exists_checked(&paths.db_path)? {
         let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, true)?;
+        enable_wal_mode(&conn)?;
         if meta.schema_version < SCHEMA_VERSION {
             apply_migrations_to_current_on_conn(&mut conn)?;
         }
@@ -708,6 +725,7 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
         let mut conn = Connection::open_with_flags(&staging_path, flags)
             .map_err(|e| map_sqlite_err(e, "create store"))?;
         configure_rw_connection(&conn)?;
+        enable_wal_mode(&conn)?;
 
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -880,10 +898,7 @@ pub fn publish(
     let (_canonical_jcs, canonical_sha256) =
         canonical_publish_digest(&input.event, input.requested_policy, &input.target_scope)?;
 
-    ensure_writable_store(paths, now)?;
-
-    let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared_lock, mut conn, _meta) = open_writable_latest_rw(paths, now)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "publish begin immediate"))?;
@@ -2044,6 +2059,7 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
         let mut staging_conn = Connection::open(&staging_path)
             .map_err(|e| map_sqlite_err(e, "open staging for incarnation rotation"))?;
         configure_rw_connection(&staging_conn)?;
+        enable_wal_mode(&staging_conn)?;
         let meta = validate_existing_store(&staging_conn, false)?;
         if meta.schema_version < SCHEMA_VERSION {
             apply_migrations_to_current_on_conn(&mut staging_conn)?;

@@ -12,8 +12,8 @@ use crate::model::{
 };
 use crate::paths::ProfilePaths;
 use crate::store::{
-    ensure_writable_store, format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err,
-    open_existing_rw_checked, tighten_db_sidecar_perms, truncate_to_millis,
+    format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err, open_writable_latest_rw,
+    tighten_db_sidecar_perms, truncate_to_millis,
 };
 use crate::validate::{
     sanitize_for_display, validate_confirmation_threshold, validate_confirmation_timeout_seconds,
@@ -23,9 +23,9 @@ use crate::validate::{
 
 use super::{
     consumer_cursor, count_visible_unread, load_attachment, load_attempt_delivery_ids, load_lease,
-    prepare_existing_v3_store, reconcile_attempts_for_lost_attachment,
-    reconcile_attempts_for_rebind, set_deliveries_wake_status, sweep_expired_tx,
-    verify_fenced_attachment, verify_store_incarnation,
+    open_existing_v3_rw, reconcile_attempts_for_lost_attachment, reconcile_attempts_for_rebind,
+    set_deliveries_wake_status, sweep_expired_tx, verify_fenced_attachment,
+    verify_store_incarnation,
 };
 
 /// Registers or reconnects a live view against `(session_ref, consumer_ids)` and returns a
@@ -49,13 +49,11 @@ pub fn session_attach(
     validate_confirmation_threshold(req.capabilities.confirmation_threshold)?;
     caller.authorize_session_op(&req.session_ref, Some(&consumer_ids))?;
 
-    if let Some(exp) = &req.expected_store_incarnation_id {
-        prepare_existing_v3_store(paths, exp)?;
+    let (_shared, mut conn, _meta) = if let Some(exp) = &req.expected_store_incarnation_id {
+        open_existing_v3_rw(paths, exp)?
     } else {
-        ensure_writable_store(paths, now)?;
-    }
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+        open_writable_latest_rw(paths, now)?
+    };
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let lease_exp = truncate_to_millis(now + Duration::seconds(ttl_secs as i64));
@@ -691,9 +689,8 @@ pub fn session_heartbeat(
     }
     let ttl_secs = validate_lease_ttl_seconds(req.lease_ttl_seconds)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let lease_exp = truncate_to_millis(now + Duration::seconds(ttl_secs as i64));
@@ -835,9 +832,8 @@ pub fn session_rebind(
     validate_opaque_id("attachment_id", &req.attachment_id)?;
     let consumer_ids = validate_consumer_id_list(&req.consumer_ids)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -947,9 +943,8 @@ pub fn session_detach(
         validate_short_token("reason", reason, 128)?;
     }
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -1128,9 +1123,7 @@ pub fn session_stop(
     }
     caller.authorize_session_op(session_ref, None)?;
 
-    prepare_existing_v3_store(paths, expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) = open_existing_v3_rw(paths, expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let reason_s = reason.unwrap_or("user_stopped").to_string();
@@ -1205,9 +1198,7 @@ pub fn session_clear_stop(
         caller.authorize_session_op(session_ref, None)?;
     }
 
-    prepare_existing_v3_store(paths, expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) = open_existing_v3_rw(paths, expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -1291,9 +1282,7 @@ pub fn create_resume_handoff(
     let conf_timeout_secs =
         validate_confirmation_timeout_seconds(cfg.confirmation_timeout_seconds)?;
 
-    prepare_existing_v3_store(paths, expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) = open_existing_v3_rw(paths, expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let now_ms = now.timestamp_millis();
