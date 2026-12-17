@@ -342,6 +342,50 @@ CREATE TABLE wake_retry_exemptions (
 );
 "#;
 
+const SCHEMA_V4_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS session_registrations (
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    workspace_path TEXT NOT NULL,
+    session_path TEXT NOT NULL,
+    exclusion_key TEXT NOT NULL,
+    exclusion_mechanism TEXT NOT NULL CHECK (exclusion_mechanism IN (
+        'sqlite_delete_shared_exclusive',
+        'flock_continuous'
+    )),
+    launcher_id TEXT NULL,
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (harness, host_profile, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_registrations_consumer
+    ON session_registrations (consumer_id);
+
+CREATE INDEX IF NOT EXISTS idx_session_registrations_exclusion_key
+    ON session_registrations (exclusion_key);
+
+CREATE TABLE IF NOT EXISTS resume_launch_log (
+    launch_id TEXT PRIMARY KEY,
+    launcher_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    launched_at TEXT NOT NULL,
+    launched_at_unix_ms INTEGER NOT NULL,
+    outcome TEXT NULL,
+    finished_at TEXT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_resume_launch_log_launcher_time
+    ON resume_launch_log (launcher_id, launched_at_unix_ms DESC);
+"#;
+
 #[derive(Debug, Clone)]
 pub struct StoreMeta {
     pub schema_version: i32,
@@ -630,6 +674,11 @@ fn apply_migrations_to_current_on_conn(conn: &mut Connection) -> Result<()> {
             .map_err(|e| map_sqlite_err(e, "migrate v2->v3 create tables"))?;
         current_version = 3;
     }
+    if current_version == 3 {
+        tx.execute_batch(SCHEMA_V4_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "migrate v3->v4 create tables"))?;
+        current_version = 4;
+    }
     if current_version == SCHEMA_VERSION {
         tx.execute(
             "UPDATE store_meta SET schema_version = ?1 WHERE singleton = 1",
@@ -736,6 +785,8 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
             .map_err(|e| map_sqlite_err(e, "init schema v2"))?;
         tx.execute_batch(SCHEMA_V3_TABLES_SQL)
             .map_err(|e| map_sqlite_err(e, "init schema v3"))?;
+        tx.execute_batch(SCHEMA_V4_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "init schema v4"))?;
         tx.execute(
             "INSERT INTO store_meta (singleton, schema_version, store_incarnation_id, created_at, dedupe_retained_since) VALUES (1, ?1, ?2, ?3, ?4)",
             params![SCHEMA_VERSION, &incarnation_id, &created_at, &dedupe_floor],
@@ -2246,6 +2297,13 @@ pub fn prune_dedupe(
             params![cutoff_ms],
         )
         .map_err(|e| map_sqlite_err(e, "prune expired wake_suppressions"))?;
+    }
+    if meta.schema_version >= 4 {
+        tx.execute(
+            "DELETE FROM resume_launch_log WHERE launched_at_unix_ms < ?1",
+            params![cutoff_ms],
+        )
+        .map_err(|e| map_sqlite_err(e, "prune expired resume_launch_log"))?;
     }
 
     // Only prune receipts whose acceptance AND occurred_at are strictly older than `cutoff_ms`,

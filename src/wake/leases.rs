@@ -1,15 +1,18 @@
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use crate::config::{CallerContext, ProfileConfig};
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{
-    AttachMode, ClearStopSource, ConsumerBaseline, PROTOCOL_VERSION, ResumeHandoffSeed,
-    SessionAttachRequest, SessionAttachResponse, SessionDetachRequest, SessionDetachResponse,
-    SessionHeartbeatRequest, SessionHeartbeatResponse, SessionLeaseRole, SessionRebindRequest,
-    SessionRebindResponse, SessionRef, SessionStopResponse, WakeStatus,
+    AttachMode, AttemptState, ClearStopSource, ConsumerBaseline, HandoffAttemptInfo,
+    PROTOCOL_VERSION, ResumeHandoffSeed, SessionAttachRequest, SessionAttachResponse,
+    SessionDetachRequest, SessionDetachResponse, SessionHeartbeatRequest, SessionHeartbeatResponse,
+    SessionLeaseRole, SessionRebindRequest, SessionRebindResponse, SessionRef, SessionStopResponse,
+    WakeStatus,
 };
+use crate::notice::render_static_notice;
 use crate::paths::ProfilePaths;
 use crate::store::{
     format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err, open_writable_latest_rw,
@@ -203,6 +206,7 @@ fn attach_ordinary_reopen(
         lease_expires_at: lease_exp_s.to_string(),
         session_stopped,
         handoff_attempt_id: None,
+        handoff_attempt: None,
         baselines,
     })
 }
@@ -419,6 +423,7 @@ fn attach_reconnect(
         lease_expires_at: lease_exp_s.to_string(),
         session_stopped: lease.session_stopped,
         handoff_attempt_id: None,
+        handoff_attempt: None,
         baselines,
     })
 }
@@ -517,6 +522,38 @@ fn attach_resume_handoff(
         ));
     }
 
+    let attempt_meta: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT wake_nonce, state, occurrence_id FROM wake_attempts WHERE attempt_id = ?1",
+            params![&attempt_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "load handoff wake_attempt"))?;
+    let (wake_nonce, attempt_state_s, attempt_occ_id) = attempt_meta.ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::StaleAttempt,
+            "Handed-off wake_attempt no longer exists.",
+        )
+    })?;
+    let attempt_state = AttemptState::from_str(&attempt_state_s)?;
+    if !matches!(
+        attempt_state,
+        AttemptState::Claimed | AttemptState::Dispatching
+    ) {
+        return Err(ApiError::new(
+            ErrorCode::StaleAttempt,
+            format!(
+                "Handed-off wake attempt '{}' is in state '{}', expected 'claimed' or 'dispatching'.",
+                attempt_id,
+                attempt_state.as_str()
+            ),
+        ));
+    }
+    let delivery_ids = load_attempt_delivery_ids(tx, &attempt_id)?;
+    let unread_count = count_visible_unread(tx, &ho_consumer, &req.session_ref, None)?;
+    let notice_text = render_static_notice(&attempt_id, &ho_consumer, unread_count, &delivery_ids)?;
+
     let attachment_id = generate_prefixed_id("att_")?;
     let continuity_token = generate_prefixed_id("ct_")?;
 
@@ -525,6 +562,17 @@ fn attach_resume_handoff(
         params![now_s, &attachment_id, token],
     )
     .map_err(|e| map_sqlite_err(e, "consume handoff_token"))?;
+
+    // Detach any launcher attachment row previously holding the lease so its expiry sweep cannot
+    // interfere with the child's transferred attempt.
+    if let Some(prev_owner) = &lease.owner_attachment_id {
+        tx.execute(
+            "UPDATE attachments SET state = 'detached', detached_at = ?1, updated_at = ?1 \
+             WHERE attachment_id = ?2 AND state = 'active'",
+            params![now_s, prev_owner],
+        )
+        .map_err(|e| map_sqlite_err(e, "detach launcher attachment on handoff"))?;
+    }
 
     tx.execute(
         "INSERT INTO attachments \
@@ -593,6 +641,16 @@ fn attach_resume_handoff(
         );
     }
 
+    let handoff_info = HandoffAttemptInfo {
+        attempt_id: attempt_id.clone(),
+        consumer_id: ho_consumer,
+        occurrence_id: attempt_occ_id.unwrap_or_default(),
+        wake_nonce,
+        delivery_ids,
+        notice_text,
+        state: attempt_state,
+    };
+
     Ok(SessionAttachResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: true,
@@ -605,6 +663,7 @@ fn attach_resume_handoff(
         lease_expires_at: lease_exp_s.to_string(),
         session_stopped: false,
         handoff_attempt_id: Some(attempt_id),
+        handoff_attempt: Some(handoff_info),
         baselines,
     })
 }

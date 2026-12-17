@@ -1069,7 +1069,7 @@ fn replay_aw10_handshake_competing_clients_crash_and_capability_gaps() {
     assert_eq!(h_resp["service_instance_id"], svc.service_instance_id);
     assert_eq!(h_resp["store_health"], "ready");
     let feats = h_resp["features"].as_array().unwrap();
-    assert!(!feats.iter().any(|f| f.as_str() == Some("resume_grants")));
+    assert!(feats.iter().any(|f| f.as_str() == Some("resume_grants")));
 
     let bad_ver_ex = find_ex("unsupported_protocol_version_fail_closed");
     let (bv_resp, bv_ok) = wire::dispatch_rpc_bytes(
@@ -1347,4 +1347,322 @@ fn replay_aw10_handshake_competing_clients_crash_and_capability_gaps() {
         &svc,
     );
     assert!(rec_ok && rec_resp["state"] == "recovered_dismissed");
+}
+
+#[test]
+fn replay_story_1_deployment_timer_closed_resume_branches_a_and_b() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let init = store::init_store(&paths, ts("2026-12-15T17:50:00Z")).unwrap();
+    let inc = init.store_incarnation_id;
+
+    let work_dir = dir.path().join("workspace");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let session_file = dir
+        .path()
+        .join("01a27bd3-92a2-720a-bb50-27f803815db5.jsonl");
+    std::fs::write(&session_file, "{}\n").unwrap();
+
+    let svc = wire::RpcServiceIdentity {
+        service_instance_id: "inst_01j9k8m2n3p4q5r6s7t8u9v0w1".to_string(),
+        service_generation: 1,
+    };
+
+    let fix = load_fixture("story-1-deployment-timer-closed-resume.json");
+    let branches = fix["branches"].as_array().unwrap();
+    let branch_a = branches
+        .iter()
+        .find(|b| b["name"] == "branch_a_authorized_safe_resume_pi")
+        .unwrap();
+    let steps = branch_a["steps"].as_array().unwrap();
+
+    // Register local trusted metadata for the exact Pi session in Branch A.
+    let reg_req = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "resume.register",
+        "wake_profile": "default",
+        "session_ref": {
+            "harness": "pi",
+            "host_profile": "default",
+            "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+        },
+        "consumer_id": "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "workspace_path": work_dir.to_str().unwrap(),
+        "session_path": session_file.to_str().unwrap(),
+        "exclusion_key": "pi:default:01a27bd3-92a2-720a-bb50-27f803815db5",
+        "exclusion_mechanism": "flock_continuous"
+    });
+    let (reg_resp, reg_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&reg_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T17:55:00Z"),
+        &svc,
+    );
+    assert!(reg_ok, "resume.register failed: {reg_resp}");
+
+    // Attach initial open view so Step 2 (clean detach) releases the session lease.
+    let init_att_req = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "session.attach",
+        "wake_profile": "default",
+        "attach_mode": "ordinary_reopen",
+        "session_ref": {
+            "harness": "pi",
+            "host_profile": "default",
+            "session_id": "01a27bd3-92a2-720a-bb50-27f803815db5"
+        },
+        "consumer_ids": ["pi:01a27bd3-92a2-720a-bb50-27f803815db5"],
+        "surface_mode": "interactive_tui",
+        "surface_visibility": "active_view",
+        "capabilities": {
+            "pull": true,
+            "notify_passive": true,
+            "notify_next_turn": false,
+            "same_chat_wake": true,
+            "closed_session_resume": true,
+            "draft_detection": true,
+            "confirmation_threshold": "payload_marker_observed"
+        }
+    });
+    let (init_att, init_att_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&init_att_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T18:09:50Z"),
+        &svc,
+    );
+    assert!(init_att_ok, "initial attach failed: {init_att}");
+
+    // Step 1: Operator schedules pinned +4h timer with policy=resume_if_closed.
+    let step1_req = &steps[0]["request"];
+    let (s1_resp, s1_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(step1_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T18:00:00Z"),
+    );
+    assert!(s1_ok, "step 1 schedule failed: {s1_resp}");
+    assert_eq!(s1_resp["requested_policy"], "resume_if_closed");
+    let occ_id = s1_resp["occurrence_id"].as_str().unwrap().to_string();
+    let grant_id = s1_resp["resume_grant_id"].as_str().unwrap().to_string();
+
+    // Step 2: Chat exits cleanly, releasing session_lease.
+    let mut step2_req = steps[1]["request"].clone();
+    step2_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    step2_req["attachment_id"] = init_att["attachment_id"].clone();
+    step2_req["binding_revision"] = init_att["binding_revision"].clone();
+    step2_req["owner_epoch"] = init_att["owner_epoch"].clone();
+    let (s2_resp, s2_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step2_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T18:10:00Z"),
+        &svc,
+    );
+    assert!(s2_ok && s2_resp["session_lease_released"] == true);
+
+    // Step 3: Scheduler fires timer at 22:00:00Z.
+    let tick = agent_wake::scheduler::tick_due_timers(&paths, ts("2026-12-15T22:00:00Z")).unwrap();
+    assert_eq!(tick.fired.len(), 1);
+    let delivery_id = tick.fired[0].delivery_id;
+
+    // Step 4: Launcher acquires continuous writer lock and atomically claims resume_grant_id.
+    let mut step4_req = steps[3]["request"].clone();
+    step4_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    step4_req["occurrence_id"] = serde_json::json!(occ_id);
+    step4_req["resume_grant_id"] = serde_json::json!(grant_id);
+    let (s4_resp, s4_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step4_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:00:00.020Z"),
+        &svc,
+    );
+    assert!(s4_ok, "step 4 resume.claim failed: {s4_resp}");
+    assert_eq!(s4_resp["grant_state"], "consumed");
+    assert_eq!(s4_resp["state"], "claimed");
+    assert_eq!(s4_resp["delivery_ids"], serde_json::json!([delivery_id]));
+    assert_eq!(
+        s4_resp["resolved_target"]["source"],
+        "local_trusted_registration"
+    );
+    let attempt_id = s4_resp["attempt_id"].as_str().unwrap().to_string();
+    let owner_epoch = s4_resp["owner_epoch"].as_u64().unwrap();
+    let handoff_token = s4_resp["handoff_token"].as_str().unwrap().to_string();
+    let wake_nonce = s4_resp["wake_nonce"].as_str().unwrap().to_string();
+
+    // Step 5: Launcher commits durable wake.mark_dispatching before spawn.
+    let mut step5_req = steps[4]["request"].clone();
+    step5_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    step5_req["attempt_id"] = serde_json::json!(attempt_id);
+    step5_req["owner_epoch"] = serde_json::json!(owner_epoch);
+    let (s5_resp, s5_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step5_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:00:00.050Z"),
+        &svc,
+    );
+    assert!(s5_ok && s5_resp["state"] == "dispatching");
+
+    // Step 6: Spawned child attaches via attach_mode=resume_handoff with single-use handoff_token.
+    let mut step6_req = steps[5]["request"].clone();
+    step6_req["handoff_token"] = serde_json::json!(handoff_token);
+    let (s6_resp, s6_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step6_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:00:01.200Z"),
+        &svc,
+    );
+    assert!(
+        s6_ok,
+        "step 6 session.attach(resume_handoff) failed: {s6_resp}"
+    );
+    assert_eq!(s6_resp["session_lease"], "owner");
+    assert_eq!(s6_resp["owner_epoch"], owner_epoch);
+    assert_eq!(s6_resp["handoff_attempt_id"], attempt_id);
+    assert_eq!(
+        s6_resp["baselines"]["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]["wake_baseline_id"],
+        delivery_id
+    );
+    assert_eq!(
+        s6_resp["baselines"]["pi:01a27bd3-92a2-720a-bb50-27f803815db5"]["new_unread_count"],
+        0
+    );
+    let child_att_id = s6_resp["attachment_id"].as_str().unwrap().to_string();
+
+    // Reusing single-use handoff_token must fail closed.
+    let (s6_replay, s6_replay_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step6_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:00:01.300Z"),
+        &svc,
+    );
+    assert!(!s6_replay_ok);
+    assert_eq!(s6_replay["error"]["code"], "stale_attempt");
+
+    // Step 7: Resumed child confirms wake with payload_marker_observed.
+    let mut step7_req = steps[6]["request"].clone();
+    step7_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    step7_req["attempt_id"] = serde_json::json!(attempt_id);
+    step7_req["attachment_id"] = serde_json::json!(child_att_id);
+    step7_req["owner_epoch"] = serde_json::json!(owner_epoch);
+    step7_req["correlation"]["wake_nonce"] = serde_json::json!(wake_nonce);
+    let (s7_resp, s7_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&step7_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:00:02.400Z"),
+        &svc,
+    );
+    assert!(s7_ok, "step 7 wake.confirm failed: {s7_resp}");
+    assert_eq!(s7_resp["state"], "confirmed");
+    assert_eq!(
+        s7_resp["confirmed_delivery_ids"],
+        serde_json::json!([delivery_id])
+    );
+    assert_eq!(s7_resp["unread_count"], 1);
+
+    // Step 8: Explicit events.ack from bound session scope.
+    let mut step8_req = steps[7]["request"].clone();
+    step8_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    step8_req["delivery_ids"] = serde_json::json!([delivery_id]);
+    let bound = CallerContext::bound_direct(
+        "pi:01a27bd3-92a2-720a-bb50-27f803815db5",
+        Some(SessionRef {
+            harness: "pi".to_string(),
+            host_profile: "default".to_string(),
+            session_id: "01a27bd3-92a2-720a-bb50-27f803815db5".to_string(),
+        }),
+        None,
+        Policy::WakeIfOpen,
+    )
+    .unwrap();
+    let (s8_resp, s8_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&step8_req).unwrap(),
+        &paths,
+        &bound,
+        ts("2026-12-15T22:00:05Z"),
+    );
+    assert!(s8_ok, "step 8 events.ack failed: {s8_resp}");
+    assert_eq!(s8_resp["acknowledged"], serde_json::json!([delivery_id]));
+
+    // Branch B: Unsupported host (claude-desktop-code, no local registration) returns resume_unsupported
+    // and leaves its delivery unread without launching a new conversation.
+    let branch_b = branches
+        .iter()
+        .find(|b| b["name"] == "branch_b_unsupported_resume_degrades_safely")
+        .unwrap();
+    let b_sched_req = serde_json::json!({
+        "protocol_version": 1,
+        "op": "timers.schedule",
+        "wake_profile": "default",
+        "request_id": "sched:claude-desktop-unsupported-03",
+        "consumer_id": "claude-desktop-code:7b2e0c4d-3e19-4c55-9a21-6c8f5e0a1111",
+        "pinned_session_ref": {
+            "harness": "claude-desktop-code",
+            "host_profile": "default",
+            "session_id": "7b2e0c4d-3e19-4c55-9a21-6c8f5e0a1111"
+        },
+        "schedule_spec": {
+            "kind": "relative",
+            "delay_seconds": 60
+        },
+        "grace_seconds": 900,
+        "policy": "resume_if_closed",
+        "payload": {
+            "kind": "reminder",
+            "subject_ref": "deploy:prod-us-east-2026-12-15",
+            "summary": "Recheck unsupported host"
+        }
+    });
+    let (bs_resp, bs_ok) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&b_sched_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:01:00Z"),
+    );
+    assert!(bs_ok, "branch b schedule failed: {bs_resp}");
+    let b_occ = bs_resp["occurrence_id"].as_str().unwrap().to_string();
+    let b_grant = bs_resp["resume_grant_id"].as_str().unwrap().to_string();
+
+    let b_tick =
+        agent_wake::scheduler::tick_due_timers(&paths, ts("2026-12-15T22:02:00Z")).unwrap();
+    assert_eq!(b_tick.fired.len(), 1);
+    let b_delivery_id = b_tick.fired[0].delivery_id;
+
+    let mut b_claim_req = branch_b["request"].clone();
+    b_claim_req["expected_store_incarnation_id"] = serde_json::json!(inc);
+    b_claim_req["occurrence_id"] = serde_json::json!(b_occ);
+    b_claim_req["resume_grant_id"] = serde_json::json!(b_grant);
+    let (bc_resp, bc_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&b_claim_req).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-15T22:02:01Z"),
+        &svc,
+    );
+    assert!(!bc_ok);
+    assert_eq!(bc_resp["error"]["code"], "resume_unsupported");
+    assert_eq!(bc_resp["error"]["details"]["delivery_id"], b_delivery_id);
+    assert_eq!(
+        bc_resp["error"]["details"]["fallback_applied"],
+        "notify_and_inbox_only"
+    );
+
+    // Delivery remains unread in inbox.
+    let snap = store::snapshot(
+        &paths,
+        &op,
+        "claude-desktop-code:7b2e0c4d-3e19-4c55-9a21-6c8f5e0a1111",
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap.unread_count, Some(1));
 }

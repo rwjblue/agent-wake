@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   classifyWakeTurnOutcome,
@@ -24,6 +25,7 @@ import {
   buildChildEnv,
   clientConfigFromEnv,
 } from "../../packages/pi/client.ts";
+import { PiSessionSharedLock, exclusionKeyForSessionFile } from "../../packages/pi/lock.ts";
 
 test("consumerIdForSession preserves valid UUIDs and hashes unsafe IDs", () => {
   assert.equal(
@@ -191,6 +193,11 @@ test("buildChildEnv scrubs inherited caller-identity env vars", () => {
     AGENT_WAKE_BOUND_HARNESS: "pi",
     AGENT_WAKE_BOUND_HOST_PROFILE: "hp",
     AGENT_WAKE_BOUND_SESSION_ID: "sid",
+    AGENT_WAKE_RESUME_HANDOFF_TOKEN: "ho_secret",
+    AGENT_WAKE_RESUME_ATTEMPT_ID: "attm_1",
+    AGENT_WAKE_RESUME_TARGET_SESSION_ID: "sid",
+    AGENT_WAKE_RESUME_EXCLUSION_KEY: "pi:key",
+    AGENT_WAKE_RESUME_LOCK_HELD: "1",
   });
   assert.equal(env.PATH, "/usr/bin");
   assert.equal(env.AGENT_WAKE_STATE_DIR, "/tmp/state");
@@ -202,6 +209,11 @@ test("buildChildEnv scrubs inherited caller-identity env vars", () => {
     "AGENT_WAKE_BOUND_HARNESS",
     "AGENT_WAKE_BOUND_HOST_PROFILE",
     "AGENT_WAKE_BOUND_SESSION_ID",
+    "AGENT_WAKE_RESUME_HANDOFF_TOKEN",
+    "AGENT_WAKE_RESUME_ATTEMPT_ID",
+    "AGENT_WAKE_RESUME_TARGET_SESSION_ID",
+    "AGENT_WAKE_RESUME_EXCLUSION_KEY",
+    "AGENT_WAKE_RESUME_LOCK_HELD",
   ]) {
     assert.equal(key in env, false, `expected ${key} to be scrubbed`);
   }
@@ -320,4 +332,32 @@ test("classifyWakeTurnOutcome distinguishes completed, failed, aborted, and unkn
     "completed",
   );
   assert.equal(classifyWakeTurnOutcome({ aborted: false }), "unknown");
+});
+
+test("PiSessionSharedLock supports concurrent multi-view SHARED holders and releases cleanly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "aw-pi-lock-test-"));
+  try {
+    const fakeSession = join(dir, "session.jsonl");
+    writeFileSync(fakeSession, "{}\n");
+    const key = exclusionKeyForSessionFile(fakeSession, "sess-123");
+    assert.ok(key.startsWith("pi:"));
+    assert.ok(key.endsWith(":sess-123"));
+
+    const lock1 = PiSessionSharedLock.tryAcquire(dir, key);
+    assert.equal(lock1.acquired, true);
+    assert.ok(lock1.lock?.held);
+
+    const lock2 = PiSessionSharedLock.tryAcquire(dir, key);
+    assert.equal(lock2.acquired, true);
+    assert.ok(lock2.lock?.held);
+
+    lock1.lock?.release();
+    assert.equal(lock1.lock?.held, false);
+    assert.equal(lock2.lock?.held, true);
+
+    lock2.lock?.release();
+    assert.equal(lock2.lock?.held, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

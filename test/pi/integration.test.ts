@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -1786,4 +1786,262 @@ test("19. Confirmed wake whose provider returns HTTP 401 settles with turn_outco
     };
     return (diag.sessions ?? []).some((s) => s.last_confirmation?.turn_outcome === "failed");
   }, 4_000);
+});
+
+function runAgentWakeJsonAsync(stateDir: string, args: string[]): Promise<Record<string, unknown>> {
+  return new Promise((resolvePromise, reject) => {
+    execFile(
+      agentWakeBin,
+      ["--state-dir", stateDir, "--json", ...args],
+      { encoding: "utf8", timeout: 30_000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`agent-wake ${args.join(" ")} failed: ${stderr || stdout || error.message}`));
+          return;
+        }
+        try {
+          resolvePromise(JSON.parse(stdout) as Record<string, unknown>);
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      },
+    );
+  });
+}
+
+test("20. Closed Pi session resumes once via local launcher preserving conversation history without replay", async (t) => {
+  const provider = await startMockProvider();
+  t.after(() => provider.close());
+  const sb = makeSandbox(t);
+  setAgentWakeEnv(t, sb.stateDir);
+
+  const seedMarker = "CLOSED_SESSION_HISTORY_MARKER_42";
+  const fileA = await createSavedSessionFile(sb, provider, `Remember this marker: ${seedMarker}`);
+  const smA = SessionManager.open(fileA, sb.sessionDir);
+  const sessionId = smA.getSessionId();
+  const consumerA = consumerIdForSession(sessionId);
+
+  // Open live Pi session, let extension attach + register trusted local resume metadata,
+  // schedule an operator-authorized --resume reminder, then close cleanly.
+  const inst = await openPackedPiSession({ sb, sessionManager: smA });
+  await eventually(() => hasAttachedSession(sb.stateDir, consumerA));
+
+  await inst.session.prompt("/agent-wake schedule --resume 0s Recheck closed deployment health");
+  await eventually(() => {
+    const list = runAgentWakeJson(sb.stateDir, ["resume", "list"]) as {
+      registrations?: Array<{ session_ref?: { session_id?: string } }>;
+    };
+    return (list.registrations ?? []).some((r) => r.session_ref?.session_id === sessionId);
+  });
+
+  // Close the Pi session completely (releases both lease and cooperative SHARED writer lock).
+  await inst.dispose();
+
+  // Configure trusted local Pi resume launcher in config.json.
+  runAgentWakeJson(sb.stateDir, [
+    "config",
+    "set-resume-launcher",
+    "pi-local",
+    "--harness",
+    "pi",
+    "--executable",
+    process.execPath,
+    "--arg",
+    piBin,
+    "--arg",
+    "--agent-dir",
+    "--arg",
+    sb.agentDir,
+    "--arg",
+    "--session",
+    "--arg",
+    "{session_path}",
+    "--arg",
+    "--provider",
+    "--arg",
+    "mock",
+    "--arg",
+    "--model",
+    "--arg",
+    "mock-model",
+    "--arg",
+    "--mode",
+    "--arg",
+    "rpc",
+    "--arg",
+    "--no-extensions",
+    "--arg",
+    "-e",
+    "--arg",
+    installedPackageDir,
+    "--arg",
+    "--no-skills",
+    "--arg",
+    "--no-mcp",
+    "--arg",
+    "--no-themes",
+    "--arg",
+    "--no-context-files",
+    "--arg",
+    "--offline",
+    "--exclusion-mechanism",
+    "sqlite_delete_shared_exclusive",
+    "--stdin-mode",
+    "keep_open",
+    "--env",
+    `AGENT_WAKE_BIN=${agentWakeBin}`,
+    "--env",
+    `PI_CODING_AGENT_DIR=${sb.agentDir}`,
+    "--env",
+    "PI_OFFLINE=1",
+  ]);
+
+  // Fire due timer and execute closed-session resume run.
+  runAgentWakeJson(sb.stateDir, ["scheduler", "tick"]);
+  const reqsBeforeResume = provider.requests.length;
+
+  const run1 = (await runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"])) as {
+    results: Array<{ outcome: string; attempt_id?: string }>;
+  };
+  assert.equal(run1.results.length, 1);
+  assert.equal(run1.results[0].outcome, "launched_confirmed", JSON.stringify(run1));
+
+  // Verify the resumed Pi process woke exactly once with both prior conversation history and wake_nonce.
+  assert.equal(provider.requests.length, reqsBeforeResume + 1);
+  const resumedPayload = JSON.stringify(provider.requests[reqsBeforeResume].messages);
+  assert.ok(
+    resumedPayload.includes(seedMarker),
+    "Resumed Pi session must include prior conversation history from exact .jsonl file",
+  );
+  assert.ok(
+    resumedPayload.includes("[Agent Wake correlation: nonce_"),
+    "Resumed Pi session must inject transient wake_nonce for payload_marker_observed confirmation",
+  );
+
+  // Verify the resumed turn persisted to the exact same .jsonl session file.
+  const persistedJsonl = readFileSync(fileA, "utf8");
+  assert.ok(
+    persistedJsonl.includes("Agent Wake notice"),
+    "Exact target .jsonl file must persist the resumed wake turn",
+  );
+
+  // Running resume run again must NOT launch a second time (grant consumed; bounded attempts).
+  const run2 = (await runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"])) as {
+    results: Array<{ outcome: string }>;
+  };
+  assert.equal(run2.results.length, 0);
+  assert.equal(provider.requests.length, reqsBeforeResume + 1);
+});
+
+test("21. Open or multi-view Pi session defers closed-session resume without launching a duplicate writer", async (t) => {
+  const provider = await startMockProvider();
+  t.after(() => provider.close());
+  const sb = makeSandbox(t);
+  setAgentWakeEnv(t, sb.stateDir);
+
+  const fileA = await createSavedSessionFile(sb, provider, "Seed live deferral test");
+  const sm1 = SessionManager.open(fileA, sb.sessionDir);
+  const sessionId = sm1.getSessionId();
+  const consumerA = consumerIdForSession(sessionId);
+
+  // Open View 1 and View 2 concurrently on the same saved Pi session (both hold SHARED SQLite lock).
+  const view1 = await openPackedPiSession({ sb, sessionManager: sm1 });
+  await eventually(() => hasAttachedSession(sb.stateDir, consumerA));
+
+  // Keep View 1 in draft mode so live wake defers while the session remains open and busy/drafting.
+  view1.ui.setEditorText("User is actively typing here");
+
+  const sm2 = SessionManager.open(fileA, sb.sessionDir);
+  const view2 = await openPackedPiSession({ sb, sessionManager: sm2, mode: "rpc" });
+
+  await view1.session.prompt("/agent-wake schedule --resume 0s Should defer while Pi is open");
+
+  runAgentWakeJson(sb.stateDir, [
+    "config",
+    "set-resume-launcher",
+    "pi-local",
+    "--harness",
+    "pi",
+    "--executable",
+    process.execPath,
+    "--arg",
+    piBin,
+    "--arg",
+    "--agent-dir",
+    "--arg",
+    sb.agentDir,
+    "--arg",
+    "--session",
+    "--arg",
+    "{session_path}",
+    "--arg",
+    "--provider",
+    "--arg",
+    "mock",
+    "--arg",
+    "--model",
+    "--arg",
+    "mock-model",
+    "--arg",
+    "--mode",
+    "--arg",
+    "rpc",
+    "--arg",
+    "--no-extensions",
+    "--arg",
+    "-e",
+    "--arg",
+    installedPackageDir,
+    "--arg",
+    "--no-skills",
+    "--arg",
+    "--no-mcp",
+    "--arg",
+    "--no-themes",
+    "--arg",
+    "--no-context-files",
+    "--arg",
+    "--offline",
+    "--exclusion-mechanism",
+    "sqlite_delete_shared_exclusive",
+    "--stdin-mode",
+    "keep_open",
+    "--env",
+    `AGENT_WAKE_BIN=${agentWakeBin}`,
+    "--env",
+    `PI_CODING_AGENT_DIR=${sb.agentDir}`,
+    "--env",
+    "PI_OFFLINE=1",
+  ]);
+
+  runAgentWakeJson(sb.stateDir, ["scheduler", "tick"]);
+  const reqsBefore = provider.requests.length;
+
+  // Case A: View 1 holds active session lease + SHARED lock -> defers without launching duplicate writer.
+  const whileView1Open = (await runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"])) as {
+    results: Array<{ outcome: string; reason?: string }>;
+  };
+  assert.equal(whileView1Open.results.length, 1);
+  assert.equal(whileView1Open.results[0].outcome, "deferred_live_session");
+  assert.equal(provider.requests.length, reqsBefore);
+
+  // Case B: Close View 1 (releasing lease AND View 1's SHARED lock). View 2 (passive RPC mode)
+  // still holds its cooperative SHARED writer lock -> launcher MUST still defer (deferred_locked_live)!
+  await view1.dispose();
+  const whileView2HoldsLock = (await runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"])) as {
+    results: Array<{ outcome: string; reason?: string }>;
+  };
+  assert.equal(whileView2HoldsLock.results.length, 1);
+  assert.equal(whileView2HoldsLock.results[0].outcome, "deferred_locked_live");
+  assert.equal(whileView2HoldsLock.results[0].reason, "session_locked_live");
+  assert.equal(provider.requests.length, reqsBefore);
+
+  // Case C: Close View 2 too -> now the session is genuinely closed and the unconsumed grant wakes once!
+  await view2.dispose();
+  const afterAllClosed = (await runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"])) as {
+    results: Array<{ outcome: string }>;
+  };
+  assert.equal(afterAllClosed.results.length, 1);
+  assert.equal(afterAllClosed.results[0].outcome, "launched_confirmed");
+  assert.equal(provider.requests.length, reqsBefore + 1);
 });

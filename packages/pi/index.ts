@@ -15,6 +15,14 @@ import {
   type Policy,
 } from "./client.ts";
 import {
+  EXCLUSION_MECHANISM_SQLITE,
+  PiSessionSharedLock,
+  canonicalSessionPath,
+  exclusionKeyForSessionFile,
+  getSharedLockMap,
+  resolveStateRoot,
+} from "./lock.ts";
+import {
   CONSUMER_ENTRY_TYPE,
   EXTENSION_KEY,
   WAKE_NOTICE_TYPE,
@@ -67,6 +75,13 @@ interface Binding {
   sessionFile: string;
   sessionRef: SessionRef;
   consumerId: string;
+  exclusionKey: string;
+  liveLock?: PiSessionSharedLock;
+  liveLockFailed: boolean;
+  liveLockReason?: string;
+  resumeRegistered: boolean;
+  handoffMode: boolean;
+  handoffPromise?: Promise<void>;
   ctx: ExtensionContext;
   abort: AbortController;
   disposed: boolean;
@@ -132,14 +147,18 @@ function parsePositiveIntEnv(name: string, fallback: number, min: number, max: n
   return Math.min(max, Math.max(min, Math.floor(n)));
 }
 
-function capabilitiesForMode(sameChatWake: boolean): Capabilities {
+function capabilitiesForMode(
+  sameChatWake: boolean,
+  closedSessionResume = false,
+  draftDetection = sameChatWake,
+): Capabilities {
   return {
     pull: true,
     notify_passive: true,
     notify_next_turn: false,
     same_chat_wake: sameChatWake,
-    closed_session_resume: false,
-    draft_detection: sameChatWake,
+    closed_session_resume: closedSessionResume,
+    draft_detection: draftDetection,
     confirmation_threshold: "payload_marker_observed",
   };
 }
@@ -195,6 +214,13 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     if (b.requiresReopen) {
       return { ready: false, readiness: "unknown", reason: "requires_reopen" };
     }
+    if (b.liveLockFailed) {
+      return {
+        ready: false,
+        readiness: "host_reserved",
+        reason: b.liveLockReason ?? "session_locked_exclusive",
+      };
+    }
     if (!b.ctx.model) {
       return { ready: false, readiness: "unknown", reason: "no_model_selected" };
     }
@@ -227,6 +253,10 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     if (!isLive(b)) return;
     if (b.requiresReopen) {
       b.ctx.ui.setStatus(EXTENSION_KEY, "wake: reopen required");
+      return;
+    }
+    if (b.liveLockFailed) {
+      b.ctx.ui.setStatus(EXTENSION_KEY, "wake: locked (resume active)");
       return;
     }
     if (b.interruptedAttemptId) {
@@ -323,6 +353,89 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     }
   }
 
+  function acquireOrReuseSharedLock(b: Binding) {
+    if (b.handoffMode) return;
+    const map = getSharedLockMap();
+    const existing = map.get(b.ctx.sessionManager);
+    if (
+      existing &&
+      existing.sessionId === b.sessionId &&
+      existing.exclusionKey === b.exclusionKey &&
+      existing.lock.held
+    ) {
+      b.liveLock = existing.lock;
+      b.liveLockFailed = false;
+      b.liveLockReason = undefined;
+      return;
+    }
+    if (existing) {
+      existing.lock.release();
+      map.delete(b.ctx.sessionManager);
+    }
+    let stateRoot: string;
+    try {
+      stateRoot = resolveStateRoot(client.config.stateDir);
+    } catch (error) {
+      b.liveLockFailed = true;
+      b.liveLockReason = error instanceof Error ? error.message : String(error);
+      return;
+    }
+    const res = PiSessionSharedLock.tryAcquire(stateRoot, b.exclusionKey);
+    if (res.acquired && res.lock) {
+      b.liveLock = res.lock;
+      b.liveLockFailed = false;
+      b.liveLockReason = undefined;
+      map.set(b.ctx.sessionManager, {
+        sessionId: b.sessionId,
+        exclusionKey: b.exclusionKey,
+        lock: res.lock,
+      });
+    } else {
+      b.liveLock = undefined;
+      b.liveLockFailed = true;
+      b.liveLockReason = res.reason ?? "session_locked_exclusive";
+    }
+  }
+
+  function releaseSharedLock(b: Binding) {
+    try {
+      const map = getSharedLockMap();
+      const existing = map.get(b.ctx.sessionManager);
+      if (existing && existing.lock === b.liveLock) {
+        map.delete(b.ctx.sessionManager);
+      }
+    } catch {
+      // Ignore stale sessionManager on teardown.
+    }
+    if (b.liveLock) {
+      b.liveLock.release();
+      b.liveLock = undefined;
+    }
+  }
+
+  async function ensureResumeRegistered(b: Binding, throwOnError = false): Promise<void> {
+    if (b.handoffMode || b.disposed) return;
+    try {
+      const resp = await client.resumeRegister(
+        {
+          session_ref: b.sessionRef,
+          consumer_id: b.consumerId,
+          workspace_path: b.ctx.cwd,
+          session_path: canonicalSessionPath(b.sessionFile),
+          exclusion_key: b.exclusionKey,
+          exclusion_mechanism: EXCLUSION_MECHANISM_SQLITE,
+        },
+        b.abort.signal,
+      );
+      if (!isLive(b)) return;
+      b.storeIncarnationId = resp.store_incarnation_id;
+      b.resumeRegistered = true;
+    } catch (error) {
+      if (throwOnError) throw error;
+      // Best-effort during passive open before store init; retried on attach/schedule.
+    }
+  }
+
   async function drainPendingOps(b: Binding): Promise<void> {
     const pending = [b.refreshPromise, b.settlingAttemptPromise, b.stopStatePromise].filter(
       (p): p is Promise<void> => Boolean(p),
@@ -352,6 +465,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         })
         .catch(() => undefined);
     }
+    releaseSharedLock(b);
   }
 
   function ensureConsumerEntryPersisted(b: Binding) {
@@ -416,7 +530,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
           expected_store_incarnation_id: reconnectStoreId,
           surface_mode: b.ctx.mode,
           surface_visibility: "active_view",
-          capabilities: capabilitiesForMode(b.sameChatWakeEnabled),
+          capabilities: capabilitiesForMode(b.sameChatWakeEnabled, !b.liveLockFailed),
           local_readiness: check.readiness,
           guard_reason: check.ready ? undefined : check.reason,
           lease_ttl_seconds: leaseTtlSeconds,
@@ -440,7 +554,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
             attach_mode: "ordinary_reopen",
             surface_mode: b.ctx.mode,
             surface_visibility: "active_view",
-            capabilities: capabilitiesForMode(b.sameChatWakeEnabled),
+            capabilities: capabilitiesForMode(b.sameChatWakeEnabled, !b.liveLockFailed),
             local_readiness: check.readiness,
             guard_reason: check.ready ? undefined : check.reason,
             lease_ttl_seconds: leaseTtlSeconds,
@@ -470,6 +584,178 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
       markRequiresReopen(b);
     } else {
       saveFenceAndContinuity(b, true);
+      if (!b.resumeRegistered && !b.handoffMode) {
+        void ensureResumeRegistered(b);
+      }
+    }
+  }
+
+  async function runResumeHandoff(
+    b: Binding,
+    handoffToken: string,
+    expectedSessionId?: string,
+  ): Promise<void> {
+    try {
+      if (expectedSessionId && expectedSessionId !== b.sessionId) {
+        process.stderr.write(
+          `agent-wake resume handoff refused: opened session '${b.sessionId}' does not match target '${expectedSessionId}'.\n`,
+        );
+        await detach("resume_session_mismatch");
+        b.ctx.shutdown();
+        return;
+      }
+      if (!b.ctx.model) {
+        process.stderr.write(
+          `agent-wake resume handoff refused: no model configured for session '${b.sessionId}'.\n`,
+        );
+        await detach("resume_no_model");
+        b.ctx.shutdown();
+        return;
+      }
+
+      const resp = await client.sessionAttach(
+        {
+          session_ref: b.sessionRef,
+          consumer_ids: [b.consumerId],
+          attach_mode: "resume_handoff",
+          handoff_token: handoffToken,
+          surface_mode: b.ctx.mode,
+          surface_visibility: "headless_owned",
+          capabilities: capabilitiesForMode(true, true, false),
+          local_readiness: "ready",
+          lease_ttl_seconds: leaseTtlSeconds,
+        },
+        b.abort.signal,
+      );
+      if (!isLive(b)) return;
+      b.storeIncarnationId = resp.store_incarnation_id;
+      b.attachmentId = resp.attachment_id;
+      b.bindingRevision = resp.binding_revision;
+      b.ownerEpoch = resp.owner_epoch;
+      b.sessionLease = resp.session_lease;
+      b.continuityToken = resp.continuity_token;
+      b.sessionStopped = resp.session_stopped;
+      b.lastHeartbeatAt = Date.now();
+      const baseline = resp.baselines[b.consumerId];
+      if (baseline) {
+        b.wakeBaselineId = baseline.wake_baseline_id;
+        b.unreadCount = baseline.unread_count;
+      }
+
+      const handoff = resp.handoff_attempt;
+      if (!handoff || !handoff.attempt_id || !handoff.wake_nonce || !handoff.notice_text) {
+        process.stderr.write(
+          `agent-wake resume handoff failed: session.attach did not return handoff_attempt details.\n`,
+        );
+        await detach("resume_missing_handoff_attempt");
+        b.ctx.shutdown();
+        return;
+      }
+
+      const inFlight: InFlightAttempt = {
+        attemptId: handoff.attempt_id,
+        wakeNonce: handoff.wake_nonce,
+        deliveryIds: handoff.delivery_ids,
+        noticeText: handoff.notice_text,
+        consumerId: handoff.consumer_id,
+        sessionId: b.sessionId,
+        inContext: false,
+        confirmed: false,
+      };
+      b.inFlightAttempt = inFlight;
+
+      const storeId = b.storeIncarnationId;
+      const attId = b.attachmentId;
+      const rev = b.bindingRevision;
+      const epoch = b.ownerEpoch;
+
+      try {
+        pi.sendMessage(
+          {
+            customType: WAKE_NOTICE_TYPE,
+            content: handoff.notice_text,
+            display: true,
+            details: {
+              version: 1,
+              attemptId: handoff.attempt_id,
+              consumerId: handoff.consumer_id,
+              sessionId: b.sessionId,
+              deliveryIds: handoff.delivery_ids,
+            },
+          },
+          { triggerTurn: true, deliverAs: "followUp" },
+        );
+      } catch (error) {
+        b.inFlightAttempt = undefined;
+        await client
+          .wakeReport({
+            expected_store_incarnation_id: storeId,
+            attempt_id: handoff.attempt_id,
+            attachment_id: attId,
+            binding_revision: rev,
+            owner_epoch: epoch,
+            outcome: "failed",
+            reason: "send_message_threw",
+          })
+          .catch(() => undefined);
+        process.stderr.write(
+          `agent-wake resume handoff sendMessage failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+        await detach("resume_send_failed");
+        b.ctx.shutdown();
+        return;
+      }
+
+      inFlight.admittedPromise = client
+        .wakeReport({
+          expected_store_incarnation_id: storeId,
+          attempt_id: handoff.attempt_id,
+          attachment_id: attId,
+          binding_revision: rev,
+          owner_epoch: epoch,
+          outcome: "admitted",
+          observed_evidence: "host_enqueue_accepted",
+          host_ref: handoff.attempt_id,
+        })
+        .catch(() => undefined);
+
+      clearTimeout(b.confirmWatchdogTimer);
+      b.confirmWatchdogTimer = setTimeout(() => {
+        if (
+          !isLive(b) ||
+          b.inFlightAttempt !== inFlight ||
+          inFlight.inContext ||
+          inFlight.confirmed ||
+          !b.ctx.isIdle()
+        ) {
+          return;
+        }
+        b.inFlightAttempt = undefined;
+        b.awaitingSettlement = false;
+        void client
+          .wakeReport({
+            expected_store_incarnation_id: storeId,
+            attempt_id: handoff.attempt_id,
+            attachment_id: attId,
+            binding_revision: rev,
+            owner_epoch: epoch,
+            outcome: "unconfirmed",
+            reason: "turn_failed_to_start",
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            void detach("resume_turn_failed_to_start").finally(() => {
+              b.ctx.shutdown();
+            });
+          });
+      }, confirmTimeoutMs);
+      b.confirmWatchdogTimer.unref();
+    } catch (error) {
+      process.stderr.write(
+        `agent-wake resume handoff error: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      await detach("resume_handoff_error");
+      b.ctx.shutdown();
     }
   }
 
@@ -994,12 +1280,30 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         : {}),
     });
 
-    const sameChatWakeEnabled = ctx.mode === "tui";
+    const rawHandoffToken = process.env.AGENT_WAKE_RESUME_HANDOFF_TOKEN?.trim();
+    const expectedTargetSessionId = process.env.AGENT_WAKE_RESUME_TARGET_SESSION_ID?.trim();
+    const lockHeldByLauncher = process.env.AGENT_WAKE_RESUME_LOCK_HELD?.trim() === "1";
+    const handoffMode = Boolean(rawHandoffToken && lockHeldByLauncher);
+    if (handoffMode) {
+      // Clear single-use handoff token from process.env immediately so child tools/subshells cannot read it.
+      delete process.env.AGENT_WAKE_RESUME_HANDOFF_TOKEN;
+      delete process.env.AGENT_WAKE_RESUME_ATTEMPT_ID;
+      delete process.env.AGENT_WAKE_RESUME_TARGET_SESSION_ID;
+      delete process.env.AGENT_WAKE_RESUME_EXCLUSION_KEY;
+      delete process.env.AGENT_WAKE_RESUME_LOCK_HELD;
+    }
+
+    const sameChatWakeEnabled = !handoffMode && ctx.mode === "tui";
+    const exclusionKey = exclusionKeyForSessionFile(resolved.sessionFile, resolved.sessionId);
     const b: Binding = {
       sessionId: resolved.sessionId,
       sessionFile: resolved.sessionFile,
       sessionRef: resolved.sessionRef,
       consumerId: resolved.consumerId,
+      exclusionKey,
+      liveLockFailed: false,
+      resumeRegistered: false,
+      handoffMode,
       ctx,
       abort: new AbortController(),
       disposed: false,
@@ -1030,10 +1334,23 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     };
 
     current = b;
-    ensureConsumerEntryPersisted(b);
-    updateStatus(b);
-    if (sameChatWakeEnabled && !requiresReopen) {
-      void runRefresh(b);
+    if (!handoffMode) {
+      acquireOrReuseSharedLock(b);
+      ensureConsumerEntryPersisted(b);
+      if (b.liveLockFailed && ctx.mode === "tui") {
+        ctx.ui.notify(
+          "Agent Wake: another exclusive resume launcher currently holds this session's writer lock; automatic wakes are paused until it finishes.",
+          "warning",
+        );
+      }
+      updateStatus(b);
+      if (sameChatWakeEnabled && !requiresReopen) {
+        void runRefresh(b);
+      } else if (!requiresReopen) {
+        void ensureResumeRegistered(b);
+      }
+    } else if (rawHandoffToken) {
+      b.handoffPromise = runResumeHandoff(b, rawHandoffToken, expectedTargetSessionId);
     }
   }
 
@@ -1502,6 +1819,12 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         }
       })().finally(() => {
         if (b.settlingAttemptPromise === settlePromise) b.settlingAttemptPromise = undefined;
+        if (b.handoffMode) {
+          void detach("resume_handoff_complete").finally(() => {
+            b.ctx.shutdown();
+          });
+          return;
+        }
         if (isLive(b) && b.sameChatWakeEnabled && !b.requiresReopen && !b.sessionStopped) {
           scheduleTick(b, 40);
         }
@@ -1560,6 +1883,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
       policy: Type.Optional(
         Type.Union([
           Type.Literal("wake_if_open"),
+          Type.Literal("resume_if_closed"),
           Type.Literal("notify"),
           Type.Literal("inbox_only"),
         ]),
@@ -1610,6 +1934,9 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
           await ensureAttached(binding, "ordinary_reopen");
         }
         const policy: Policy = params.policy ?? "wake_if_open";
+        if (policy === "resume_if_closed" && !binding.resumeRegistered) {
+          await ensureResumeRegistered(binding);
+        }
         const resp = await client.scheduleTimer(
           {
             request_id: params.request_id ?? `pi-${randomUUID()}`,
@@ -1866,7 +2193,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         [
           "Agent Wake commands:",
           "  /agent-wake status",
-          "  /agent-wake schedule <delay|rfc3339> <summary...>",
+          "  /agent-wake schedule [--resume] <delay|rfc3339> <summary...>",
           "  /agent-wake timers [all]",
           "  /agent-wake cancel <timer_id>",
           "  /agent-wake inbox [all|<delivery_id>]",
@@ -1937,6 +2264,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         const lines = [
           `Session: ${sanitizeTerminalText(binding.sessionId, 128)} (${sanitizeTerminalText(binding.consumerId, 128)})`,
           `Mode: ${ctx.mode} | Lease: ${binding.sessionLease} (epoch ${binding.ownerEpoch}) | Wake enabled: ${binding.sameChatWakeEnabled ? "yes" : "no (passive mode)"}`,
+          `Writer lock: ${binding.liveLock?.held ? "shared (live)" : binding.liveLockFailed ? `contended (${sanitizeTerminalText(binding.liveLockReason ?? "locked", 64)})` : binding.handoffMode ? "exclusive (launcher)" : "none"} | Resume registered: ${binding.resumeRegistered ? "yes" : "no"}`,
           `Unread: ${snap.unread_count ?? 0} (new since open: ${snap.new_unread_count ?? 0}) | Scheduled timers: ${timers.timers?.length ?? 0}${timers.has_more ? "+" : ""}`,
           `Scheduler: ${sched.lock_held ? `running (pid ${sched.pid ?? "?"})` : "offline (open-chat ticks active while Pi is open)"}`,
           `Guards: stopped=${binding.sessionStopped}, readiness=${check.readiness}${check.ready ? "" : ` (${check.reason})`}${binding.interruptedAttemptId ? `, interrupted=${sanitizeTerminalText(binding.interruptedAttemptId, 64)}` : ""}${binding.lastUnconfirmed ? `, last_unconfirmed=${sanitizeTerminalText(binding.lastUnconfirmed.attemptId, 64)}` : ""}`,
@@ -1952,10 +2280,21 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         if (binding.sameChatWakeEnabled && !binding.attachmentId && !binding.requiresReopen) {
           await ensureAttached(binding, binding.pendingReconnect ? "reconnect" : "ordinary_reopen");
         }
-        const when = parts[1];
-        const summary = trimmed.replace(/^schedule\s+\S+\s*/i, "").trim();
+        let allowResume = false;
+        let whenIdx = 1;
+        if (parts[1] === "--resume" || parts[1] === "--resume-if-closed") {
+          allowResume = true;
+          whenIdx = 2;
+        }
+        const when = parts[whenIdx];
+        const summary = allowResume
+          ? trimmed.replace(/^schedule\s+--resume(?:-if-closed)?\s+\S+\s*/i, "").trim()
+          : trimmed.replace(/^schedule\s+\S+\s*/i, "").trim();
         if (!when || !summary) {
-          ctx.ui.notify("Usage: /agent-wake schedule <delay|rfc3339> <summary...>", "warning");
+          ctx.ui.notify(
+            "Usage: /agent-wake schedule [--resume] <delay|rfc3339> <summary...>",
+            "warning",
+          );
           return;
         }
         const spec = parseScheduleArg(when);
@@ -1966,20 +2305,24 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
           );
           return;
         }
+        if (allowResume) {
+          await ensureResumeRegistered(binding, true);
+        }
+        const policy: Policy = allowResume ? "resume_if_closed" : "wake_if_open";
         const resp = await client.scheduleTimer(
           {
             request_id: `pi-cmd-${randomUUID()}`,
             consumer_id: binding.consumerId,
             pinned_session_ref: binding.sessionRef,
             schedule_spec: spec,
-            policy: "wake_if_open",
+            policy,
             payload: {
               kind: "timer.reminder",
               subject_ref: "reminder",
               summary,
             },
           },
-          { scope },
+          allowResume ? {} : { scope },
         );
         binding.storeIncarnationId = resp.store_incarnation_id;
         binding.activeTimersCount++;

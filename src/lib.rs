@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod cli;
+pub mod cli_resume;
 pub mod cli_wake;
 pub mod config;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod mcp;
 pub mod model;
 pub mod notice;
 pub mod paths;
+pub mod resume;
 pub mod scheduler;
 pub mod store;
 pub mod timers;

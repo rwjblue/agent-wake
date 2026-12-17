@@ -40,8 +40,8 @@ All agent-callable tools invoke `agent-wake` with `BoundAgent` scoping (`--as-bo
 
 ### Slash commands (`/agent-wake`)
 
-- `/agent-wake status` — show session binding, lease role (`owner`/`standby`), unread deliveries, scheduled timers, scheduler status, and active guards.
-- `/agent-wake schedule <delay|rfc3339> <summary...>` — schedule a `wake_if_open` reminder for this saved session.
+- `/agent-wake status` — show session binding, lease role (`owner`/`standby`), cooperative writer lock and resume registration status, unread deliveries, scheduled timers, scheduler status, and active guards.
+- `/agent-wake schedule [--resume] <delay|rfc3339> <summary...>` — schedule a `wake_if_open` reminder (or, with `--resume`, an operator-authorized `resume_if_closed` reminder that can reopen this exact closed chat via a configured local launcher).
 - `/agent-wake timers [all]` — list scheduled or settled reminders.
 - `/agent-wake cancel <timer_id>` — cancel a scheduled reminder.
 - `/agent-wake inbox [all|<delivery_id>]` — inspect unread or all deliveries (or one delivery's full structured details payload) without acknowledging them.
@@ -58,6 +58,7 @@ All agent-callable tools invoke `agent-wake` with `BoundAgent` scoping (`--as-bo
 - **Stopping automatic turns:** Pressing Escape/Stop during a turn or running `/agent-wake stop` sets `session_stopped` in Agent Wake and suppresses further automatic wakes until you send a new human message or run `/agent-wake resume`.
 - **Guards and coordination:** Automatic wakes defer through active editor drafts (`getEditorText()`), pending UI prompts/approvals (`ui_prompt_start`/`ui_prompt_end`), active turns, queued messages, input preflight, standby views (single-owner `owner_epoch` lease), and sibling Pi extensions using `Symbol.for("pi.idle-wake.v1")`. All guards are rechecked synchronously after `wake.mark_dispatching` with zero `await`s before `pi.sendMessage`.
 - **Confirmation boundary:** The extension injects a transient `wake_nonce` correlation marker in `context` (without mutating persisted session history) and verifies it in `before_provider_request` before calling `wake.confirm(payload_marker_observed)`. If a context transform drops the marker before `before_provider_request`, the attempt is marked `unconfirmed` without blind retry and surfaced to the operator while keeping the delivery unread in `/agent-wake inbox`. Note Pi's documented host ceiling: a *later* extension's `before_provider_request` hook runs after this hook and could still rewrite the outgoing payload.
+- **Closed-session resume & ownership boundary:** Saved Pi sessions hold a cooperative multi-view SQLite `DELETE`-mode `SHARED` live writer lock (`<state_root>/locks/writer-<sha256>.sqlite3`) and register their exact `.jsonl` path, workspace directory, and exclusion key locally (`resume.register`). When a due operator-authorized `resume_if_closed` timer fires and no live view holds the lease or `SHARED` lock, a locally configured `agent-wake` resume launcher (`agent-wake config set-resume-launcher`) acquires `BEGIN EXCLUSIVE` on the same lock file, hands a single-use `handoff_token` to `pi --session <abs-path> --mode rpc -e @rwjblue/pi-agent-wake`, confirms the single wake turn via `payload_marker_observed`, detaches, and exits without replaying older backlog. Multiple live Pi views coexist under `SHARED` locks and defer launches without spawning a second writer. **Boundary:** unmanaged Pi processes launched without this extension (for example `pi --no-extensions --session <path>`) do not acquire the cooperative lock and are outside the managed ownership boundary.
 
 ## Environment Variables
 

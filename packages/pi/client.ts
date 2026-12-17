@@ -74,6 +74,15 @@ export interface ConsumerBaseline {
   wake_baseline_id: number;
 }
 
+export interface HandoffAttemptInfo {
+  attempt_id: string;
+  consumer_id: string;
+  occurrence_id?: string | null;
+  delivery_ids: number[];
+  wake_nonce: string;
+  notice_text: string;
+}
+
 export interface SessionAttachResponse {
   protocol_version: number;
   ok: true;
@@ -85,8 +94,54 @@ export interface SessionAttachResponse {
   continuity_token: string;
   lease_expires_at: string;
   session_stopped: boolean;
-  requires_reopen: boolean;
+  requires_reopen?: boolean;
+  handoff_attempt_id?: string | null;
+  handoff_attempt?: HandoffAttemptInfo | null;
   baselines: Record<string, ConsumerBaseline>;
+}
+
+export type ExclusionMechanism = "sqlite_delete_shared_exclusive" | "flock_continuous";
+
+export interface SessionRegistrationRecord {
+  session_ref: SessionRef;
+  consumer_id: string;
+  workspace_path: string;
+  session_path: string;
+  exclusion_key: string;
+  exclusion_mechanism: ExclusionMechanism;
+  launcher_id?: string | null;
+  archived: boolean;
+  registered_at: string;
+  updated_at: string;
+}
+
+export interface ResumeRegisterResponse {
+  protocol_version: number;
+  ok: true;
+  store_incarnation_id: string;
+  registration: SessionRegistrationRecord;
+}
+
+export interface ResumePendingCandidate {
+  delivery_id: number;
+  occurrence_id: string;
+  resume_grant_id: string;
+  consumer_id: string;
+  session_ref: SessionRef;
+  grace_until: string;
+  expires_at?: string | null;
+  status: string;
+  reason?: string | null;
+  launcher_id?: string | null;
+}
+
+export interface ResumePendingResponse {
+  protocol_version: number;
+  ok: true;
+  store_health: string;
+  daemon_phase: string;
+  store_incarnation_id?: string | null;
+  candidates: ResumePendingCandidate[];
 }
 
 export interface SessionHeartbeatResponse {
@@ -446,6 +501,11 @@ const SCRUBBED_IDENTITY_ENV_VARS = [
   "AGENT_WAKE_BOUND_HARNESS",
   "AGENT_WAKE_BOUND_HOST_PROFILE",
   "AGENT_WAKE_BOUND_SESSION_ID",
+  "AGENT_WAKE_RESUME_HANDOFF_TOKEN",
+  "AGENT_WAKE_RESUME_ATTEMPT_ID",
+  "AGENT_WAKE_RESUME_TARGET_SESSION_ID",
+  "AGENT_WAKE_RESUME_EXCLUSION_KEY",
+  "AGENT_WAKE_RESUME_LOCK_HELD",
 ] as const;
 
 export function buildChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -641,6 +701,7 @@ export class AgentWakeClient {
       consumer_ids: string[];
       attach_mode: "ordinary_reopen" | "reconnect" | "resume_handoff";
       continuity_token?: string;
+      handoff_token?: string;
       expected_store_incarnation_id?: string;
       surface_mode: string;
       surface_visibility: "active_view" | "background_tab" | "headless_owned" | "server_only";
@@ -662,11 +723,45 @@ export class AgentWakeClient {
       lease_ttl_seconds: params.lease_ttl_seconds,
     };
     if (params.continuity_token) fields.continuity_token = params.continuity_token;
+    if (params.handoff_token) fields.handoff_token = params.handoff_token;
     if (params.expected_store_incarnation_id) {
       fields.expected_store_incarnation_id = params.expected_store_incarnation_id;
     }
     if (params.guard_reason) fields.guard_reason = params.guard_reason;
     return this.wire<SessionAttachResponse>("session.attach", fields, { scope: "adapter", signal });
+  }
+
+  resumeRegister(
+    params: {
+      session_ref: SessionRef;
+      consumer_id: string;
+      workspace_path: string;
+      session_path: string;
+      exclusion_key: string;
+      exclusion_mechanism: ExclusionMechanism;
+      launcher_id?: string;
+      archived?: boolean;
+    },
+    signal?: AbortSignal,
+  ): Promise<ResumeRegisterResponse> {
+    const fields: Record<string, unknown> = {
+      session_ref: params.session_ref,
+      consumer_id: params.consumer_id,
+      workspace_path: params.workspace_path,
+      session_path: params.session_path,
+      exclusion_key: params.exclusion_key,
+      exclusion_mechanism: params.exclusion_mechanism,
+    };
+    if (params.launcher_id) fields.launcher_id = params.launcher_id;
+    if (params.archived !== undefined) fields.archived = params.archived;
+    return this.wire<ResumeRegisterResponse>("resume.register", fields, {
+      scope: "adapter",
+      signal,
+    });
+  }
+
+  resumePending(signal?: AbortSignal): Promise<ResumePendingResponse> {
+    return this.wire<ResumePendingResponse>("resume.pending", {}, { scope: "adapter", signal });
   }
 
   sessionHeartbeat(

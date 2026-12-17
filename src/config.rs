@@ -5,11 +5,15 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::error::{ApiError, ErrorCode, Result};
-use crate::model::{Policy, SessionRef};
+use crate::model::{
+    DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS, DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR,
+    ExclusionMechanism, LauncherStdinMode, LockHandoffMode, MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+    MAX_RESUME_LAUNCHES_PER_HOUR, MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS, Policy, SessionRef,
+};
 use crate::paths::{ProfilePaths, open_private_rw, set_file_private_perms};
 use crate::validate::{
     sanitize_for_display, validate_confirmation_timeout_seconds, validate_consumer_id,
-    validate_producer_namespace, validate_session_ref, validate_short_token,
+    validate_opaque_id, validate_producer_namespace, validate_session_ref, validate_short_token,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -27,6 +31,47 @@ pub struct ProfileConfig {
     /// Optional service-side confirmation/dispatch timeout override (seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_timeout_seconds: Option<u64>,
+    /// Operator-configured trusted local closed-session resume launchers (`docs/protocol.md` §6.4).
+    /// Executable paths, fixed args, and env come strictly from local config — never from events
+    /// or timer payloads.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resume_launchers: BTreeMap<String, ResumeLauncherConfig>,
+}
+
+fn default_resume_launcher_timeout_seconds() -> u64 {
+    DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS
+}
+
+fn default_resume_max_launches_per_hour() -> u32 {
+    DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ResumeLauncherConfig {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_profile: Option<String>,
+    pub executable: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub exclusion_mechanism: ExclusionMechanism,
+    #[serde(default)]
+    pub handoff_mode: LockHandoffMode,
+    #[serde(default)]
+    pub stdin_mode: LauncherStdinMode,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_resume_launcher_timeout_seconds")]
+    pub timeout_seconds: u64,
+    #[serde(default = "default_resume_max_launches_per_hour")]
+    pub max_launches_per_hour: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -256,6 +301,118 @@ impl ProfileConfig {
         if self.confirmation_timeout_seconds.is_some() {
             validate_confirmation_timeout_seconds(self.confirmation_timeout_seconds)?;
         }
+        for (id, launcher) in &self.resume_launchers {
+            validate_opaque_id("resume_launcher_id", id)?;
+            validate_short_token("harness", &launcher.harness, 64)?;
+            if let Some(hp) = &launcher.host_profile {
+                validate_short_token("host_profile", hp, 256)?;
+            }
+            if launcher.executable.is_empty()
+                || launcher.executable.len() > 4096
+                || launcher.executable.chars().any(|c| c.is_control())
+                || !Path::new(&launcher.executable).is_absolute()
+            {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Resume launcher '{}' executable must be a non-empty absolute path without control characters.",
+                        sanitize_for_display(id)
+                    ),
+                ));
+            }
+            if launcher.args.len() > 64 {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Resume launcher '{}' cannot specify more than 64 arguments.",
+                        sanitize_for_display(id)
+                    ),
+                ));
+            }
+            for arg in &launcher.args {
+                if arg.len() > 4096 || arg.chars().any(|c| c == '\0' || c.is_control()) {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Resume launcher '{}' contains an invalid argument (control char or >4096 bytes).",
+                            sanitize_for_display(id)
+                        ),
+                    ));
+                }
+            }
+            if launcher.timeout_seconds < MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS
+                || launcher.timeout_seconds > MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS
+            {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Resume launcher '{}' timeout_seconds must be between {} and {}.",
+                        sanitize_for_display(id),
+                        MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+                        MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS
+                    ),
+                ));
+            }
+            if launcher.max_launches_per_hour == 0
+                || launcher.max_launches_per_hour > MAX_RESUME_LAUNCHES_PER_HOUR
+            {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Resume launcher '{}' max_launches_per_hour must be between 1 and {}.",
+                        sanitize_for_display(id),
+                        MAX_RESUME_LAUNCHES_PER_HOUR
+                    ),
+                ));
+            }
+            for (k, v) in &launcher.env {
+                if k.is_empty()
+                    || k.len() > 128
+                    || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    || k.as_bytes()[0].is_ascii_digit()
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Resume launcher '{}' contains invalid env variable name '{}'.",
+                            sanitize_for_display(id),
+                            sanitize_for_display(k)
+                        ),
+                    ));
+                }
+                if v.len() > 4096 || v.chars().any(|c| c == '\0' || c.is_control()) {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Resume launcher '{}' env value for '{}' contains control characters or exceeds 4096 bytes.",
+                            sanitize_for_display(id),
+                            sanitize_for_display(k)
+                        ),
+                    ));
+                }
+                if matches!(
+                    k.as_str(),
+                    "AGENT_WAKE_AS_PRODUCER"
+                        | "AGENT_WAKE_AS_BOUND_CALLER"
+                        | "AGENT_WAKE_BOUND_CONSUMER"
+                        | "AGENT_WAKE_BOUND_HARNESS"
+                        | "AGENT_WAKE_BOUND_HOST_PROFILE"
+                        | "AGENT_WAKE_BOUND_SESSION_ID"
+                        | "AGENT_WAKE_RESUME_HANDOFF_TOKEN"
+                        | "AGENT_WAKE_RESUME_LOCK_HELD"
+                        | "AGENT_WAKE_RESUME_TARGET_SESSION_ID"
+                ) {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Resume launcher '{}' cannot override reserved Agent Wake env var '{}'.",
+                            sanitize_for_display(id),
+                            sanitize_for_display(k)
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -268,6 +425,75 @@ impl ProfileConfig {
         self.wake_surface_policies.iter().find(|p| {
             p.harness == harness && p.host_profile == host_profile && p.surface_mode == surface_mode
         })
+    }
+
+    /// Resolves a single enabled trusted local resume launcher for `(harness, host_profile)`.
+    /// Prefers an explicit `launcher_id` when registered, then an exact `host_profile` match,
+    /// then a single harness-wide wildcard launcher. Fails closed on ambiguity.
+    pub fn resolve_resume_launcher<'a>(
+        &'a self,
+        harness: &str,
+        host_profile: &str,
+        explicit_launcher_id: Option<&str>,
+    ) -> Result<Option<(&'a str, &'a ResumeLauncherConfig)>> {
+        if let Some(id) = explicit_launcher_id {
+            let Some((k, l)) = self.resume_launchers.get_key_value(id) else {
+                return Ok(None);
+            };
+            if !l.enabled
+                || l.harness != harness
+                || l.host_profile
+                    .as_deref()
+                    .is_some_and(|hp| hp != host_profile)
+            {
+                return Ok(None);
+            }
+            return Ok(Some((k.as_str(), l)));
+        }
+        let exact: Vec<(&str, &ResumeLauncherConfig)> = self
+            .resume_launchers
+            .iter()
+            .filter(|(_, l)| {
+                l.enabled && l.harness == harness && l.host_profile.as_deref() == Some(host_profile)
+            })
+            .map(|(k, l)| (k.as_str(), l))
+            .collect();
+        if exact.len() == 1 {
+            return Ok(Some(exact[0]));
+        }
+        if exact.len() > 1 {
+            return Err(ApiError::new(
+                ErrorCode::ResumeUnsupported,
+                format!(
+                    "Multiple enabled resume launchers match '{}/{}'; pin an explicit launcher_id on the session registration.",
+                    sanitize_for_display(harness),
+                    sanitize_for_display(host_profile)
+                ),
+            ));
+        }
+        let wildcard: Vec<(&str, &ResumeLauncherConfig)> = self
+            .resume_launchers
+            .iter()
+            .filter(|(_, l)| l.enabled && l.harness == harness && l.host_profile.is_none())
+            .map(|(k, l)| (k.as_str(), l))
+            .collect();
+        if wildcard.len() == 1 {
+            return Ok(Some(wildcard[0]));
+        }
+        if wildcard.len() > 1 {
+            return Err(ApiError::new(
+                ErrorCode::ResumeUnsupported,
+                format!(
+                    "Multiple enabled resume launchers match harness '{}'; pin an explicit launcher_id on the session registration.",
+                    sanitize_for_display(harness)
+                ),
+            ));
+        }
+        Ok(None)
+    }
+
+    pub fn has_enabled_resume_launchers(&self) -> bool {
+        self.resume_launchers.values().any(|l| l.enabled)
     }
 }
 
@@ -1085,6 +1311,154 @@ impl CallerContext {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Authorizes local trusted session registration/unregistration for closed-session resume.
+    /// Permitted only for local operator CLI or a bound harness adapter matching the target session.
+    pub fn authorize_resume_register(&self, sr: &SessionRef, consumer_id: &str) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                session_ref,
+            } => {
+                if sr.harness != *harness {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        format!(
+                            "Bound adapter '{}' cannot register session for harness '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(&sr.harness)
+                        ),
+                    ));
+                }
+                if let Some(bound_sr) = session_ref
+                    && bound_sr != sr
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        "Bound adapter cannot register a different session_ref than configured.",
+                    ));
+                }
+                if let Some(allowed) = allowed_consumers
+                    && !allowed.iter().any(|a| a == consumer_id)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized for consumer '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(consumer_id)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                format!(
+                    "Registered producer '{}' cannot register or manage closed-session resume targets.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent { .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                "Bound agent callers cannot register or modify local resume targets.",
+            )),
+        }
+    }
+
+    /// Authorizes `resume.claim` and closed-session launcher execution.
+    pub fn authorize_resume_claim(&self, sr: &SessionRef) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
+            Self::BoundAdapter {
+                harness,
+                session_ref,
+                ..
+            } => {
+                if sr.harness != *harness {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        format!(
+                            "Bound adapter '{}' cannot claim closed-session resume for harness '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(&sr.harness)
+                        ),
+                    ));
+                }
+                if let Some(bound_sr) = session_ref
+                    && bound_sr != sr
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        "Bound adapter cannot claim closed-session resume for a different session_ref.",
+                    ));
+                }
+                Ok(())
+            }
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                format!(
+                    "Registered producer '{}' is not authorized to invoke resume.claim.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent { .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                "Bound agent callers are not authorized to invoke resume.claim.",
+            )),
+        }
+    }
+
+    /// Authorizes read-only `resume.list` / `resume.pending` inspection.
+    pub fn authorize_resume_inspect(
+        &self,
+        consumer_filter: Option<&str>,
+        harness_filter: Option<&str>,
+    ) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                ..
+            } => {
+                if let Some(h) = harness_filter
+                    && h != harness
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        "Bound adapter cannot inspect resume registrations for a different harness.",
+                    ));
+                }
+                if let (Some(allowed), Some(cid)) = (allowed_consumers, consumer_filter)
+                    && !allowed.iter().any(|a| a == cid)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized for consumer '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(cid)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                format!(
+                    "Registered producer '{}' cannot inspect resume registrations.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent { .. } => Err(ApiError::new(
+                ErrorCode::ResumeUnauthorized,
+                "Bound agent callers cannot inspect resume registrations.",
+            )),
         }
     }
 }
