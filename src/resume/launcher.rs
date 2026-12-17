@@ -800,6 +800,14 @@ fn create_lifeline_pipe()
     Ok((read_fd, write_fd))
 }
 
+fn absolutize_for_child(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
 fn spawn_supervised_child(
     paths: &ProfilePaths,
     launcher: &ResumeLauncherConfig,
@@ -838,7 +846,8 @@ fn spawn_supervised_child(
         cmd.env(k, v);
     }
 
-    cmd.env(STATE_DIR_ENV, &paths.state_root);
+    let abs_state_root = absolutize_for_child(&paths.state_root)?;
+    cmd.env(STATE_DIR_ENV, &abs_state_root);
     cmd.env("AGENT_WAKE_PROFILE", &paths.wake_profile);
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AGENT_WAKE_BIN", exe);
@@ -860,9 +869,10 @@ fn spawn_supervised_child(
             cmd.env("AGENT_WAKE_RESUME_LOCK_FD", flock_fd.to_string());
             (Some(flock_fd), None, None)
         } else if let Some(child_lock_path) = writer_lock.child_lock_path() {
+            let abs_child_lock = absolutize_for_child(child_lock_path)?;
             let (read_fd, write_fd) = create_lifeline_pipe()?;
             let read_raw = read_fd.as_raw_fd();
-            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", child_lock_path);
+            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", &abs_child_lock);
             cmd.env("AGENT_WAKE_RESUME_LIFELINE_FD", read_raw.to_string());
             (Some(read_raw), Some(read_fd), Some(write_fd))
         } else {
@@ -872,7 +882,8 @@ fn spawn_supervised_child(
     #[cfg(not(unix))]
     {
         if let Some(child_lock_path) = writer_lock.child_lock_path() {
-            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", child_lock_path);
+            let abs_child_lock = absolutize_for_child(child_lock_path)?;
+            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", &abs_child_lock);
         }
     }
 

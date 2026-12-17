@@ -2023,3 +2023,116 @@ fn timeout_kills_process_group_including_forked_grandchild_holding_lock() {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_state_dir_exports_absolute_state_and_child_lock_paths_to_workspace_child() {
+    let dir = TempDir::new().unwrap();
+    let parent_cwd = dir.path().join("launcher-cwd");
+    let state_rel = "rel-state";
+    let state_abs = parent_cwd.join(state_rel);
+    let workspace_dir = dir.path().join("other-workspace");
+    fs::create_dir_all(&parent_cwd).unwrap();
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let paths = ProfilePaths::resolve(Some(&state_abs), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let sfile = workspace_dir.join("sess-rel.jsonl");
+    fs::write(&sfile, "{}\n").unwrap();
+    let env_dump = dir.path().join("child-env.txt");
+
+    let script = dir.path().join("dump-env.sh");
+    write_executable_script(
+        &script,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$AGENT_WAKE_STATE_DIR\" \"$AGENT_WAKE_RESUME_CHILD_LOCK_PATH\" > \"{}\"\nexit 0\n",
+            env_dump.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::default();
+    cfg.resume_launchers.insert(
+        "rel-launcher".to_string(),
+        ResumeLauncherConfig {
+            enabled: true,
+            harness: "rel".to_string(),
+            host_profile: None,
+            executable: script.to_str().unwrap().to_string(),
+            args: vec!["{session_path}".to_string()],
+            env: BTreeMap::new(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            stdin_mode: LauncherStdinMode::Null,
+            timeout_seconds: 15,
+            max_launches_per_hour: 10,
+        },
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let sr = SessionRef {
+        harness: "rel".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-rel".to_string(),
+    };
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "rel:sess".to_string(),
+            workspace_path: workspace_dir.to_str().unwrap().to_string(),
+            session_path: sfile.to_str().unwrap().to_string(),
+            exclusion_key: "rel:sess:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: Some("rel-launcher".to_string()),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_due_resume_timer(&paths, &op, &sr, "rel:sess", "req-rel-path", 600, now);
+
+    // Invoke real CLI with a RELATIVE `--state-dir` from `parent_cwd`, while the child runs in
+    // `workspace_dir`. Both exported env paths must be absolute and point under `state_abs`.
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-wake"))
+        .current_dir(&parent_cwd)
+        .args(["--state-dir", state_rel, "--json", "resume", "run"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "resume run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    let mut lines = dumped.lines();
+    let child_state = std::path::PathBuf::from(lines.next().unwrap());
+    let child_lock = std::path::PathBuf::from(lines.next().unwrap());
+    assert!(
+        child_state.is_absolute(),
+        "AGENT_WAKE_STATE_DIR must be absolute, got {}",
+        child_state.display()
+    );
+    assert!(
+        child_lock.is_absolute(),
+        "AGENT_WAKE_RESUME_CHILD_LOCK_PATH must be absolute, got {}",
+        child_lock.display()
+    );
+    assert_eq!(
+        fs::canonicalize(&child_state).unwrap(),
+        fs::canonicalize(&state_abs).unwrap()
+    );
+    assert!(
+        fs::canonicalize(child_lock.parent().unwrap())
+            .unwrap()
+            .starts_with(fs::canonicalize(&state_abs).unwrap()),
+        "child lock {} must live under {}",
+        child_lock.display(),
+        state_abs.display()
+    );
+}
