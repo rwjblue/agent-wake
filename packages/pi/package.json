@@ -1,0 +1,37 @@
+{
+  "name": "@rwjblue/pi-agent-wake",
+  "version": "0.1.0",
+  "description": "Pi extension for Agent Wake reminders, inbox pull/ACK, and idle same-chat wakes",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rwjblue/agent-wake.git",
+    "directory": "packages/pi"
+  },
+  "keywords": [
+    "pi-package",
+    "agent-wake"
+  ],
+  "files": [
+    "dist/"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.10.0",
+    "typebox": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "skills": [
+      "./dist/skills"
+    ],
+    "changelogPath": "./dist/CHANGELOG.md"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/build-pi.ts"
+  }
+}

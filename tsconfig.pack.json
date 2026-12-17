@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "./packages/pi",
+    "noEmit": false,
+    "noEmitOnError": true
+  },
+  "include": ["packages/pi/*.ts"]
+}

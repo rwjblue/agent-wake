@@ -1,8 +1,9 @@
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = "clippy,rustfmt" }
+node = "22.24.0"
 
 [tasks.check]
-description = "Run formatting, lint, and test checks (same command as CI)"
+description = "Run formatting, lint, Rust tests, and Pi package verification/tests (same command as CI)"
 run = "./scripts/check.sh"
 
 [tasks.fmt]
@@ -16,3 +17,7 @@ run = "cargo clippy --locked --all-targets -- -D warnings"
 [tasks.test]
 description = "Run full Rust test suite"
 run = "cargo test --locked"
+
+[tasks.pi]
+description = "Typecheck, pack/verify, and test the native Pi extension package"
+run = "npm run typecheck && npm run build:pi && npm run verify:pi && npm run test:pi"

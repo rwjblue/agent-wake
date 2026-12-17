@@ -2,10 +2,11 @@
 
 commit-message-default: auto
 
-Install the pinned Rust toolchain (`1.100.1`) with `mise install` or `rustup`.
+Install the pinned Rust (`1.100.1`) and Node.js (`22.24.0`) toolchains with `mise install` (or `rustup` + Node `>= 22.19.0`).
 Run `./scripts/check.sh` (or `mise run check`) to execute the exact checks run
 in CI (`cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`,
-and `cargo test --locked`).
+`cargo test --locked`, `cargo build --locked`, `npm run typecheck`, `npm run build:pi`,
+`npm run verify:pi`, and `npm run test:pi`).
 
 Use disposable `--state-dir` / `AGENT_WAKE_STATE_DIR` roots for local testing.
 Do not modify user-level profiles, push release tags, or publish packages without

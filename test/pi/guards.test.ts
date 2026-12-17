@@ -1,0 +1,323 @@
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { test } from "node:test";
+import {
+  classifyWakeTurnOutcome,
+  computeNextRefreshDelayMs,
+  consumerIdForSession,
+  formatForkExplanation,
+  formatStopControlHint,
+  formatTransientWakeContent,
+  formatUnsavedSessionGuidance,
+  hostProfileForSessionFile,
+  parseRelativeDurationSeconds,
+  parseScheduleArg,
+  parseWakeNoticeDetails,
+  payloadContainsNonce,
+  readEditorDraft,
+  sanitizeTerminalText,
+} from "../../packages/pi/guards.ts";
+import {
+  AgentWakeClient,
+  AgentWakeError,
+  buildChildEnv,
+  clientConfigFromEnv,
+} from "../../packages/pi/client.ts";
+
+test("consumerIdForSession preserves valid UUIDs and hashes unsafe IDs", () => {
+  assert.equal(
+    consumerIdForSession("550e8400-e29b-41d4-a716-446655440000"),
+    "pi:550e8400-e29b-41d4-a716-446655440000",
+  );
+  const hashed = consumerIdForSession("unsafe/session id with spaces");
+  assert.match(hashed, /^pi:sha256:[0-9a-f]{32}$/);
+});
+
+test("hostProfileForSessionFile is deterministic per canonical parent directory", () => {
+  const a = hostProfileForSessionFile("/tmp/aw-test-dir-a/session-1.jsonl");
+  const b = hostProfileForSessionFile("/tmp/aw-test-dir-a/session-2.jsonl");
+  const c = hostProfileForSessionFile("/tmp/aw-test-dir-b/session-1.jsonl");
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.match(a, /^pi-dir:[0-9a-f]{24}$/);
+});
+
+test("parseRelativeDurationSeconds and parseScheduleArg parse relative and RFC 3339 inputs", () => {
+  assert.equal(parseRelativeDurationSeconds("0s"), 0);
+  assert.equal(parseRelativeDurationSeconds("5s"), 5);
+  assert.equal(parseRelativeDurationSeconds("1h30m"), 5400);
+  assert.equal(parseRelativeDurationSeconds("-5s"), undefined);
+  assert.equal(parseRelativeDurationSeconds("5"), undefined);
+
+  assert.deepEqual(parseScheduleArg("15m"), { kind: "relative", delay_seconds: 900 });
+  assert.deepEqual(parseScheduleArg("2026-12-17T18:00:00Z"), {
+    kind: "absolute",
+    fire_at: "2026-12-17T18:00:00Z",
+  });
+  assert.equal(parseScheduleArg("2026-12-17T18:00:00"), undefined);
+  assert.equal(parseScheduleArg("not-a-time"), undefined);
+});
+
+test("payloadContainsNonce detects wake_nonce across provider payload shapes and handles cycles", () => {
+  const nonce = "wn_abc123456789";
+  const tagged = formatTransientWakeContent("Agent Wake notice", nonce);
+
+  assert.equal(payloadContainsNonce({ messages: [{ role: "user", content: tagged }] }, nonce), true);
+  assert.equal(
+    payloadContainsNonce(
+      { input: [{ role: "user", content: [{ type: "input_text", text: tagged }] }] },
+      nonce,
+    ),
+    true,
+  );
+  assert.equal(
+    payloadContainsNonce({ contents: [{ parts: [{ text: tagged }] }] }, nonce),
+    true,
+  );
+  assert.equal(
+    payloadContainsNonce({ context: { messages: [{ content: [{ type: "text", text: tagged }] }] } }, nonce),
+    true,
+  );
+  assert.equal(
+    payloadContainsNonce({ messages: [{ role: "user", content: "unrelated prompt" }] }, nonce),
+    false,
+  );
+
+  const cyclic: Record<string, unknown> = { messages: [] };
+  (cyclic.messages as unknown[]).push(cyclic);
+  assert.equal(payloadContainsNonce(cyclic, nonce), false);
+
+  // Long chat histories must not exhaust the scan budget before reaching the trailing wake notice.
+  const longHistory = Array.from({ length: 20_000 }, (_, i) => ({
+    role: "user",
+    content: [{ type: "text", text: `history-${i}` }],
+  }));
+  longHistory.push({
+    role: "user",
+    content: [{ type: "text", text: tagged }],
+  });
+  assert.equal(payloadContainsNonce({ messages: longHistory }, nonce), true);
+});
+
+test("readEditorDraft fails closed when getEditorText throws or returns non-string", () => {
+  assert.deepEqual(readEditorDraft({ getEditorText: () => "" }), { ok: true, text: "" });
+  assert.deepEqual(readEditorDraft({ getEditorText: () => "draft" }), { ok: true, text: "draft" });
+  assert.deepEqual(
+    readEditorDraft({
+      getEditorText: () => {
+        throw new Error("editor unavailable");
+      },
+    }),
+    { ok: false },
+  );
+  assert.deepEqual(
+    readEditorDraft({
+      getEditorText: () => undefined as unknown as string,
+    }),
+    { ok: false },
+  );
+});
+
+test("parseWakeNoticeDetails validates v1 notice metadata strictly", () => {
+  assert.deepEqual(
+    parseWakeNoticeDetails({
+      version: 1,
+      attemptId: "att_1",
+      consumerId: "pi:abc",
+      sessionId: "abc",
+      deliveryIds: [1, 2],
+    }),
+    {
+      version: 1,
+      attemptId: "att_1",
+      consumerId: "pi:abc",
+      sessionId: "abc",
+      deliveryIds: [1, 2],
+    },
+  );
+  assert.equal(parseWakeNoticeDetails({ version: 2, attemptId: "att_1" }), undefined);
+  assert.equal(
+    parseWakeNoticeDetails({
+      version: 1,
+      attemptId: "att_1",
+      consumerId: "pi:abc",
+      sessionId: "abc",
+      deliveryIds: [],
+    }),
+    undefined,
+  );
+});
+
+test("unsaved, fork, and stop explanations are clear and actionable", () => {
+  assert.match(
+    formatUnsavedSessionGuidance({ kind: "unsaved_memory", sessionId: "s1" }),
+    /--no-session/,
+  );
+  assert.match(
+    formatUnsavedSessionGuidance({
+      kind: "unsaved_pending",
+      sessionId: "s2",
+      sessionFile: "/tmp/s2.jsonl",
+    }),
+    /first message/,
+  );
+  assert.match(formatForkExplanation(), /Forked sessions/);
+  assert.match(formatStopControlHint(), /\/agent-wake stop/);
+});
+
+test("sanitizeTerminalText strips ANSI/OSC escapes, controls, newlines, and truncates", () => {
+  const nasty = "ok\u001b]52;c;cHduZWQ=\u0007\u001b[2J\u001b[Hspoofed\u202e line\nsecond\tline";
+  const cleaned = sanitizeTerminalText(nasty, 200);
+  assert.equal(cleaned.includes("\u001b"), false);
+  assert.equal(cleaned.includes("\u0007"), false);
+  assert.equal(cleaned.includes("\n"), false);
+  assert.equal(cleaned.includes("\u202e"), false);
+  assert.equal(cleaned, "ok spoofed line second line");
+
+  const truncated = sanitizeTerminalText("a".repeat(50), 10);
+  assert.equal(truncated.length, 10);
+  assert.ok(truncated.endsWith("…"));
+});
+
+test("buildChildEnv scrubs inherited caller-identity env vars", () => {
+  const env = buildChildEnv({
+    PATH: "/usr/bin",
+    AGENT_WAKE_STATE_DIR: "/tmp/state",
+    AGENT_WAKE_AS_PRODUCER: "p",
+    AGENT_WAKE_AS_BOUND_CALLER: "portable-mcp",
+    AGENT_WAKE_AS_BOUND_ADAPTER: "a",
+    AGENT_WAKE_BOUND_CONSUMER: "c",
+    AGENT_WAKE_BOUND_HARNESS: "pi",
+    AGENT_WAKE_BOUND_HOST_PROFILE: "hp",
+    AGENT_WAKE_BOUND_SESSION_ID: "sid",
+  });
+  assert.equal(env.PATH, "/usr/bin");
+  assert.equal(env.AGENT_WAKE_STATE_DIR, "/tmp/state");
+  for (const key of [
+    "AGENT_WAKE_AS_PRODUCER",
+    "AGENT_WAKE_AS_BOUND_CALLER",
+    "AGENT_WAKE_AS_BOUND_ADAPTER",
+    "AGENT_WAKE_BOUND_CONSUMER",
+    "AGENT_WAKE_BOUND_HARNESS",
+    "AGENT_WAKE_BOUND_HOST_PROFILE",
+    "AGENT_WAKE_BOUND_SESSION_ID",
+  ]) {
+    assert.equal(key in env, false, `expected ${key} to be scrubbed`);
+  }
+});
+
+test("AgentWakeClient rejects relative AGENT_WAKE_BIN paths", async () => {
+  const client = new AgentWakeClient({ bin: "./relative/agent-wake", profile: "default" });
+  await assert.rejects(
+    () => client.schedulerStatus(),
+    (err: unknown) => err instanceof AgentWakeError && err.code === "invalid_config",
+  );
+});
+
+test("AgentWakeClient handles child stdin EPIPE cleanly when subprocess exits immediately", async () => {
+  const falseBin = ["/bin/false", "/usr/bin/false"].find((p) => existsSync(p));
+  assert.ok(falseBin, "expected /bin/false or /usr/bin/false to exist");
+  const failClient = new AgentWakeClient({ bin: falseBin, profile: "default" });
+  await assert.rejects(
+    () => failClient.snapshot("pi:test-epipe"),
+    (err: unknown) => err instanceof AgentWakeError && err.code === "cli_exec_failed",
+  );
+});
+
+test("AgentWakeClient and clientConfigFromEnv resolve relative stateDir against launch cwd", () => {
+  const direct = new AgentWakeClient({ bin: "agent-wake", stateDir: ".wake-state-direct", profile: "default" });
+  assert.equal(direct.config.stateDir, resolve(".wake-state-direct"));
+
+  const prev = process.env.AGENT_WAKE_STATE_DIR;
+  try {
+    process.env.AGENT_WAKE_STATE_DIR = ".wake-state-env";
+    const cfg = clientConfigFromEnv();
+    assert.equal(cfg.stateDir, resolve(".wake-state-env"));
+  } finally {
+    if (prev === undefined) delete process.env.AGENT_WAKE_STATE_DIR;
+    else process.env.AGENT_WAKE_STATE_DIR = prev;
+  }
+});
+
+test("computeNextRefreshDelayMs caps idle backoff and long poll intervals at heartbeat deadline", () => {
+  const now = 10_000;
+  // Default 1s poll + 15s lease (5s heartbeat) uses gentle 3s idle backoff.
+  assert.equal(
+    computeNextRefreshDelayMs({
+      pollMs: 1_000,
+      explicitPollMs: false,
+      heartbeatIntervalMs: 5_000,
+      hasAttachment: true,
+      lastHeartbeatAt: now,
+      now,
+      unreadCount: 0,
+      activeTimersCount: 0,
+      hasInFlightAttempt: false,
+      hasLastError: false,
+      sessionLease: "owner",
+    }),
+    3_000,
+  );
+
+  // Short 2s lease (666ms heartbeat) caps default idle backoff so the lease never expires.
+  assert.equal(
+    computeNextRefreshDelayMs({
+      pollMs: 1_000,
+      explicitPollMs: false,
+      heartbeatIntervalMs: 666,
+      hasAttachment: true,
+      lastHeartbeatAt: now,
+      now,
+      unreadCount: 0,
+      activeTimersCount: 0,
+      hasInFlightAttempt: false,
+      hasLastError: false,
+      sessionLease: "owner",
+    }),
+    666,
+  );
+
+  // Explicit 30s poll interval with default 15s lease (5s heartbeat) is capped at remaining heartbeat window.
+  assert.equal(
+    computeNextRefreshDelayMs({
+      pollMs: 30_000,
+      explicitPollMs: true,
+      heartbeatIntervalMs: 5_000,
+      hasAttachment: true,
+      lastHeartbeatAt: now - 1_200,
+      now,
+      unreadCount: 0,
+      activeTimersCount: 0,
+      hasInFlightAttempt: true,
+      hasLastError: false,
+      sessionLease: "owner",
+    }),
+    3_800,
+  );
+});
+
+test("classifyWakeTurnOutcome distinguishes completed, failed, aborted, and unknown turns", () => {
+  assert.equal(classifyWakeTurnOutcome({ aborted: true, lastHttpStatus: 200 }), "aborted");
+  assert.equal(
+    classifyWakeTurnOutcome({ aborted: false, lastAssistantStopReason: "aborted" }),
+    "aborted",
+  );
+  assert.equal(
+    classifyWakeTurnOutcome({ aborted: false, lastHttpStatus: 401, lastAssistantStopReason: "error" }),
+    "failed",
+  );
+  assert.equal(
+    classifyWakeTurnOutcome({ aborted: false, lastAssistantHasError: true }),
+    "failed",
+  );
+  assert.equal(
+    classifyWakeTurnOutcome({ aborted: false, lastHttpStatus: 500 }),
+    "failed",
+  );
+  assert.equal(
+    classifyWakeTurnOutcome({ aborted: false, lastHttpStatus: 200, lastAssistantStopReason: "stop" }),
+    "completed",
+  );
+  assert.equal(classifyWakeTurnOutcome({ aborted: false }), "unknown");
+});
