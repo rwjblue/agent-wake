@@ -190,6 +190,10 @@ pub fn resume_register(
         .as_ref()
         .map(|e| e.created_at.clone())
         .unwrap_or_else(|| now_s.clone());
+    let effective_launcher_id = req
+        .launcher_id
+        .clone()
+        .or_else(|| existing.as_ref().and_then(|e| e.launcher_id.clone()));
     let archived_int: i64 = if req.archived { 1 } else { 0 };
 
     tx.execute(
@@ -203,7 +207,7 @@ pub fn resume_register(
            session_path = excluded.session_path, \
            exclusion_key = excluded.exclusion_key, \
            exclusion_mechanism = excluded.exclusion_mechanism, \
-           launcher_id = excluded.launcher_id, \
+           launcher_id = COALESCE(excluded.launcher_id, session_registrations.launcher_id), \
            archived = excluded.archived, \
            updated_at = excluded.updated_at",
         params![
@@ -215,7 +219,7 @@ pub fn resume_register(
             &req.session_path,
             &req.exclusion_key,
             req.exclusion_mechanism.as_str(),
-            req.launcher_id.as_deref(),
+            effective_launcher_id.as_deref(),
             archived_int,
             &created_at,
             &now_s,
@@ -238,7 +242,7 @@ pub fn resume_register(
             session_path: req.session_path.clone(),
             exclusion_key: req.exclusion_key.clone(),
             exclusion_mechanism: req.exclusion_mechanism,
-            launcher_id: req.launcher_id.clone(),
+            launcher_id: effective_launcher_id,
             archived: req.archived,
             created_at,
             updated_at: now_s,
@@ -840,7 +844,9 @@ fn classify_pending_candidate(
     let one_hour_ago_ms = now_ms - 3_600_000;
     let recent_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM resume_launch_log WHERE launcher_id = ?1 AND launched_at_unix_ms >= ?2",
+            "SELECT COUNT(*) FROM resume_launch_log \
+             WHERE launcher_id = ?1 AND launched_at_unix_ms >= ?2 \
+               AND COALESCE(outcome, '') != 'released_pre_spawn'",
             params![&resolved.0, one_hour_ago_ms],
             |r| r.get(0),
         )

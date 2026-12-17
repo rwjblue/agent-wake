@@ -457,6 +457,12 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     const b = current;
     if (!b) return;
     current = undefined;
+    b.disposed = true;
+    // Allow an in-flight session.attach to finish returning its attachment_id before aborting
+    // background ops so a newly committed server lease is always cleanly detached on shutdown.
+    if (b.attachPromise) {
+      await b.attachPromise.catch(() => undefined);
+    }
     disposeLocal(b, false);
     await drainPendingOps(b);
     if (b.attachmentId && b.storeIncarnationId) {
@@ -574,12 +580,13 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         throw error;
       }
     }
-    if (!isLive(b)) return;
-    b.pendingReconnect = undefined;
+    // Record attachment identity even if dispose raced with session.attach so detach can release it.
     b.storeIncarnationId = resp.store_incarnation_id;
     b.attachmentId = resp.attachment_id;
     b.bindingRevision = resp.binding_revision;
     b.ownerEpoch = resp.owner_epoch;
+    if (!isLive(b)) return;
+    b.pendingReconnect = undefined;
     b.sessionLease = resp.session_lease;
     b.continuityToken = resp.continuity_token;
     b.sessionStopped = resp.session_stopped;

@@ -1423,3 +1423,113 @@ fn resume_pending_enforces_bound_adapter_consumer_and_session_scope() {
     assert_eq!(pending_b.candidates[0].consumer_id, "scoped:b");
     assert_eq!(pending_b.candidates[0].session_ref, sr_b);
 }
+
+#[cfg(unix)]
+#[test]
+fn resume_register_preserves_explicit_launcher_id_and_pending_ignores_released_pre_spawn() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let session_file = dir.path().join("sess-preserve.jsonl");
+    fs::write(&session_file, "{}\n").unwrap();
+    let dummy_exec = dir.path().join("noop.sh");
+    write_executable_script(&dummy_exec, "#!/bin/sh\nexit 0\n");
+
+    let mut cfg = ProfileConfig::default();
+    for lid in ["launcher-a", "launcher-b"] {
+        cfg.resume_launchers.insert(
+            lid.to_string(),
+            ResumeLauncherConfig {
+                enabled: true,
+                harness: "multi".to_string(),
+                host_profile: None,
+                executable: dummy_exec.to_str().unwrap().to_string(),
+                args: vec!["{session_path}".to_string()],
+                env: BTreeMap::new(),
+                exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+                stdin_mode: LauncherStdinMode::Null,
+                timeout_seconds: 30,
+                max_launches_per_hour: 1,
+            },
+        );
+    }
+    cfg.save_private(&paths).unwrap();
+
+    let sr = SessionRef {
+        harness: "multi".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-preserve".to_string(),
+    };
+    let first = resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "multi:sess".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: session_file.to_str().unwrap().to_string(),
+            exclusion_key: "multi:sess:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: Some("launcher-b".to_string()),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        first.registration.launcher_id.as_deref(),
+        Some("launcher-b")
+    );
+
+    // Automatic re-registration omitting launcher_id must preserve explicit launcher-b.
+    let second = resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "multi:sess".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: session_file.to_str().unwrap().to_string(),
+            exclusion_key: "multi:sess:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(
+        second.registration.launcher_id.as_deref(),
+        Some("launcher-b"),
+        "omitting launcher_id on re-register must preserve explicit launcher selection"
+    );
+
+    // Record a released_pre_spawn reservation for launcher-b (which has max_launches_per_hour = 1).
+    let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    conn.execute(
+        "INSERT INTO resume_launch_log \
+         (launch_id, launcher_id, attempt_id, occurrence_id, harness, host_profile, session_id, \
+          launched_at, launched_at_unix_ms, outcome, finished_at) \
+         VALUES ('rlaunch_rel', 'launcher-b', 'attm_rel', 'occ_rel', 'multi', 'default', 'sess-preserve', \
+                 ?1, ?2, 'released_pre_spawn', ?1)",
+        rusqlite::params![now.to_rfc3339(), now.timestamp_millis()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // A fresh due reminder must classify as ready (not rate_limited) and resolve launcher-b.
+    schedule_due_resume_timer(&paths, &op, &sr, "multi:sess", "req-rel", 600, now);
+    let pending = resume_pending(&paths, &op, now).unwrap();
+    assert_eq!(pending.candidates.len(), 1);
+    assert_eq!(pending.candidates[0].status, "ready");
+    assert_eq!(
+        pending.candidates[0].resolved_launcher_id.as_deref(),
+        Some("launcher-b")
+    );
+}
