@@ -14,8 +14,8 @@ use crate::model::{
 };
 use crate::paths::{ProfilePaths, ReadLockState, path_exists_checked};
 use crate::store::{
-    ensure_writable_v2_store, format_utc_rfc3339, format_utc_rfc3339_ms, generate_prefixed_id,
-    map_sqlite_err, migrate_existing_v1_to_v2_if_needed, open_existing_rw_checked,
+    ensure_writable_store, format_utc_rfc3339, format_utc_rfc3339_ms, generate_prefixed_id,
+    map_sqlite_err, migrate_existing_store_to_latest_if_needed, open_existing_rw_checked,
     open_readonly_checked, tighten_db_sidecar_perms, truncate_to_millis,
 };
 use crate::validate::{
@@ -227,7 +227,7 @@ pub fn schedule(
         ));
     }
 
-    ensure_writable_v2_store(paths, now)?;
+    ensure_writable_store(paths, now)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
     let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
@@ -641,6 +641,17 @@ pub fn list(
         clauses.push("consumer_id = ?".to_string());
         param_values.push(rusqlite::types::Value::Text(c.clone()));
     }
+    if let Some(allowed) = &scope.allowed_consumers {
+        if allowed.is_empty() {
+            clauses.push("1 = 0".to_string());
+        } else {
+            let placeholders = allowed.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            clauses.push(format!("consumer_id IN ({})", placeholders));
+            for c in allowed {
+                param_values.push(rusqlite::types::Value::Text(c.clone()));
+            }
+        }
+    }
     match &scope.visibility {
         VisibilityScope::OperatorAll => {}
         VisibilityScope::ConsumerOnly => {
@@ -886,7 +897,7 @@ pub fn cancel(
         }
     }
 
-    migrate_existing_v1_to_v2_if_needed(paths)?;
+    migrate_existing_store_to_latest_if_needed(paths)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
     let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
@@ -1056,6 +1067,11 @@ fn timer_visible_to_scope(
 ) -> bool {
     if let Some(req_consumer) = &scope.consumer_filter
         && req_consumer != consumer_id
+    {
+        return false;
+    }
+    if let Some(allowed) = &scope.allowed_consumers
+        && !allowed.iter().any(|a| a == consumer_id)
     {
         return false;
     }

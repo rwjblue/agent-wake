@@ -671,3 +671,1119 @@ fn cli_json_argument_errors_emit_structured_json_and_exit_one() {
     assert_eq!(js["ok"], false);
     assert_eq!(js["error"]["code"], "invalid_payload");
 }
+
+#[test]
+fn cli_session_ownership_busy_guard_failover_and_diagnostics() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+
+    let init = run_cli(state, &["init", "--json"], None);
+    assert!(init.status.success());
+    let inc = parse_stdout_json(&init)["store_incarnation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // First verify a plain `session attach` (no capability flags, no --local-readiness) defaults
+    // to passive (D2) and NEVER claims newly published work.
+    let passive_att = run_cli(
+        state,
+        &[
+            "session",
+            "attach",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-passive",
+            "--consumer",
+            "demo:s-passive",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    );
+    assert!(passive_att.status.success());
+    let pa = parse_stdout_json(&passive_att);
+    let pa_id = pa["attachment_id"].as_str().unwrap().to_string();
+    let pub_passive = run_cli(
+        state,
+        &[
+            "events",
+            "publish",
+            "--consumer",
+            "demo:s-passive",
+            "--idempotency-key",
+            "passive-1",
+            "--policy",
+            "wake_if_open",
+            "--kind",
+            "ci.completed",
+            "--occurred-at",
+            "2026-12-16T12:00:00Z",
+            "--subject-ref",
+            "opaque:passive",
+            "--summary",
+            "Passive event",
+            "--json",
+        ],
+        None,
+    );
+    assert!(pub_passive.status.success());
+    let passive_claim = run_cli(
+        state,
+        &[
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &pa_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "demo:s-passive",
+            "--json",
+        ],
+        None,
+    );
+    assert!(passive_claim.status.success());
+    let pc_json = parse_stdout_json(&passive_claim);
+    assert_eq!(pc_json["claimed"], false);
+    assert_eq!(pc_json["deferred"], true);
+    assert_eq!(pc_json["defer_reason"], "same_chat_wake_unsupported");
+
+    // Attach View A (owner) and View B (standby) on the same session with opt-in wake capabilities.
+    let att_a_out = run_cli(
+        state,
+        &[
+            "session",
+            "attach",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-1",
+            "--consumer",
+            "demo:s-1",
+            "--same-chat-wake",
+            "--draft-detection",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    );
+    assert!(att_a_out.status.success());
+    let att_a = parse_stdout_json(&att_a_out);
+    assert_eq!(att_a["session_lease"], "owner");
+    assert_eq!(att_a["owner_epoch"], 1);
+    let att_a_id = att_a["attachment_id"].as_str().unwrap().to_string();
+
+    let att_b_out = run_cli(
+        state,
+        &[
+            "session",
+            "attach",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-1",
+            "--consumer",
+            "demo:s-1",
+            "--same-chat-wake",
+            "--draft-detection",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    );
+    assert!(att_b_out.status.success());
+    let att_b = parse_stdout_json(&att_b_out);
+    assert_eq!(att_b["session_lease"], "standby");
+    assert_eq!(att_b["owner_epoch"], 1);
+    let att_b_id = att_b["attachment_id"].as_str().unwrap().to_string();
+
+    // Publish an event after both views attached.
+    let pub_out = run_cli(
+        state,
+        &[
+            "events",
+            "publish",
+            "--consumer",
+            "demo:s-1",
+            "--idempotency-key",
+            "cli-wake-1",
+            "--policy",
+            "wake_if_open",
+            "--kind",
+            "ci.completed",
+            "--occurred-at",
+            "2026-12-16T12:00:00Z",
+            "--subject-ref",
+            "opaque:pr-10",
+            "--summary",
+            "UNTRUSTED_CLI_SECRET_SUMMARY",
+            "--json",
+        ],
+        None,
+    );
+    assert!(pub_out.status.success());
+
+    // View B (standby) is denied wake.claim with lease_held_by_other.
+    let deny_b = run_cli(
+        state,
+        &[
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_b_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "demo:s-1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(deny_b.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&deny_b)["error"]["code"],
+        "lease_held_by_other"
+    );
+
+    // View A sets busy guard -> wake.claim defers cleanly without claiming.
+    let busy_claim = run_cli(
+        state,
+        &[
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_a_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "demo:s-1",
+            "--local-readiness",
+            "busy",
+            "--guard-reason",
+            "turn_in_progress",
+            "--json",
+        ],
+        None,
+    );
+    assert!(busy_claim.status.success());
+    let bc_json = parse_stdout_json(&busy_claim);
+    assert_eq!(bc_json["claimed"], false);
+    assert_eq!(bc_json["deferred"], true);
+    assert_eq!(bc_json["defer_reason"], "turn_in_progress");
+
+    // View A detaches -> View B promotes to owner (epoch 2) and claims the pending delivery!
+    let det_a = run_cli(
+        state,
+        &[
+            "session",
+            "detach",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_a_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(det_a.status.success());
+    assert_eq!(parse_stdout_json(&det_a)["session_lease_released"], true);
+
+    let promo_b = run_cli(
+        state,
+        &[
+            "session",
+            "heartbeat",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_b_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--request-ownership",
+            "--json",
+        ],
+        None,
+    );
+    assert!(promo_b.status.success());
+    let pb_json = parse_stdout_json(&promo_b);
+    assert_eq!(pb_json["session_lease"], "owner");
+    assert_eq!(pb_json["owner_epoch"], 2);
+
+    let claim_b = run_cli(
+        state,
+        &[
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_b_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "2",
+            "--consumer",
+            "demo:s-1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(claim_b.status.success());
+    let cb_json = parse_stdout_json(&claim_b);
+    assert_eq!(cb_json["claimed"], true);
+    assert_eq!(cb_json["delivery_ids"], serde_json::json!([2]));
+
+    // Diagnostics shows active owner & suppressions and never leaks untrusted summary.
+    let diag_out = run_cli(
+        state,
+        &[
+            "wake",
+            "diagnostics",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(diag_out.status.success());
+    let diag_text = String::from_utf8_lossy(&diag_out.stdout);
+    assert!(!diag_text.contains("UNTRUSTED_CLI_SECRET_SUMMARY"));
+    let diag_json = parse_stdout_json(&diag_out);
+    assert_eq!(diag_json["sessions"][0]["owner_attachment_id"], att_b_id);
+    assert_eq!(diag_json["sessions"][0]["owner_epoch"], 2);
+}
+
+#[test]
+fn cli_bound_adapter_config_surface_policy_and_bound_agent_denial() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+
+    let init = run_cli(state, &["init", "--json"], None);
+    assert!(init.status.success());
+    let inc = parse_stdout_json(&init)["store_incarnation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Configure a BoundAdapter via CLI and an operator D2 wake surface policy for a draft-blind surface.
+    let set_ad = run_cli(
+        state,
+        &[
+            "config",
+            "set-bound-adapter",
+            "pi-adapter",
+            "--harness",
+            "pi",
+            "--allow-consumer",
+            "pi:allowed",
+            "--json",
+        ],
+        None,
+    );
+    assert!(set_ad.status.success());
+
+    // BoundAdapter attaches to its allowed consumer as draft-blind (no --draft-detection).
+    let att_out = run_cli(
+        state,
+        &[
+            "--as-bound-adapter",
+            "pi-adapter",
+            "session",
+            "attach",
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-ad-1",
+            "--consumer",
+            "pi:allowed",
+            "--same-chat-wake",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    );
+    assert!(att_out.status.success());
+    let att_id = parse_stdout_json(&att_out)["attachment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // BoundAdapter is refused on a consumer outside its allowlist.
+    let bad_att = run_cli(
+        state,
+        &[
+            "--as-bound-adapter",
+            "pi-adapter",
+            "session",
+            "attach",
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-ad-2",
+            "--consumer",
+            "pi:forbidden",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(bad_att.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&bad_att)["error"]["code"],
+        "consumer_unauthorized"
+    );
+
+    // Publish event -> without operator D2 policy, draft-blind adapter defers.
+    assert!(
+        run_cli(
+            state,
+            &[
+                "events",
+                "publish",
+                "--consumer",
+                "pi:allowed",
+                "--idempotency-key",
+                "d2-cli-1",
+                "--policy",
+                "wake_if_open",
+                "--kind",
+                "ci.completed",
+                "--occurred-at",
+                "2026-12-16T12:00:00Z",
+                "--subject-ref",
+                "opaque:d2",
+                "--summary",
+                "Done",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    let def = run_cli(
+        state,
+        &[
+            "--as-bound-adapter",
+            "pi-adapter",
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "pi:allowed",
+            "--json",
+        ],
+        None,
+    );
+    assert!(def.status.success());
+    assert_eq!(
+        parse_stdout_json(&def)["defer_reason"],
+        "draft_detection_unavailable"
+    );
+
+    // Operator configures D2 wake surface policy -> BoundAdapter can now claim!
+    assert!(
+        run_cli(
+            state,
+            &[
+                "config",
+                "set-wake-surface-policy",
+                "--harness",
+                "pi",
+                "--host-profile",
+                "default",
+                "--surface-mode",
+                "interactive_tui",
+                "--allow-wake-without-draft-guard",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    let cl = run_cli(
+        state,
+        &[
+            "--as-bound-adapter",
+            "pi-adapter",
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "pi:allowed",
+            "--json",
+        ],
+        None,
+    );
+    assert!(cl.status.success());
+    assert_eq!(parse_stdout_json(&cl)["claimed"], true);
+
+    // Persist session_stopped, then verify:
+    // 1. BoundAgent (--as-bound-consumer) is DENIED clear-stop (both default and human_turn) and detach!
+    // 2. BoundAdapter calling clear-stop without --source hits default `operator_clear` and is denied!
+    // 3. Operator calling clear-stop without --source succeeds via default `operator_clear`.
+    assert!(
+        run_cli(
+            state,
+            &[
+                "--as-bound-adapter",
+                "pi-adapter",
+                "session",
+                "stop",
+                "--expected-incarnation",
+                &inc,
+                "--harness",
+                "pi",
+                "--host-profile",
+                "default",
+                "--session-id",
+                "s-ad-1",
+                "--reason",
+                "user_escape",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    let agent_clear = run_cli(
+        state,
+        &[
+            "--as-bound-consumer",
+            "pi:allowed",
+            "--bound-harness",
+            "pi",
+            "--bound-host-profile",
+            "default",
+            "--bound-session-id",
+            "s-ad-1",
+            "session",
+            "clear-stop",
+            "--expected-incarnation",
+            &inc,
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-ad-1",
+            "--source",
+            "human_turn",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(agent_clear.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&agent_clear)["error"]["code"],
+        "consumer_unauthorized"
+    );
+
+    let agent_detach = run_cli(
+        state,
+        &[
+            "--as-bound-consumer",
+            "pi:allowed",
+            "--bound-harness",
+            "pi",
+            "--bound-host-profile",
+            "default",
+            "--bound-session-id",
+            "s-ad-1",
+            "session",
+            "detach",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(agent_detach.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&agent_detach)["error"]["code"],
+        "consumer_unauthorized"
+    );
+
+    // Adapter calling clear-stop without --source defaults to operator_clear (operator-only -> denied).
+    let adapter_default_clear = run_cli(
+        state,
+        &[
+            "--as-bound-adapter",
+            "pi-adapter",
+            "session",
+            "clear-stop",
+            "--expected-incarnation",
+            &inc,
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-ad-1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(adapter_default_clear.status.code(), Some(1));
+    assert_eq!(
+        parse_stdout_json(&adapter_default_clear)["error"]["code"],
+        "consumer_unauthorized"
+    );
+
+    // Operator calling clear-stop without --source succeeds cleanly.
+    let op_clear = run_cli(
+        state,
+        &[
+            "session",
+            "clear-stop",
+            "--expected-incarnation",
+            &inc,
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-ad-1",
+            "--json",
+        ],
+        None,
+    );
+    assert!(op_clear.status.success());
+    assert_eq!(parse_stdout_json(&op_clear)["session_stopped"], false);
+
+    // Codex P2: Explicit `--config /path/custom.json` propagates to wake runtime policy checks
+    // (ignoring permissive default config.json when custom config omits the opt-in, and honoring
+    // the custom config when it sets the opt-in).
+    let custom_cfg = tmp.path().join("custom-profile.json");
+    let custom_cfg_str = custom_cfg.to_str().unwrap();
+    let att_cfg = parse_stdout_json(&run_cli(
+        state,
+        &[
+            "--config",
+            custom_cfg_str,
+            "session",
+            "attach",
+            "--harness",
+            "pi",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "s-cfg-1",
+            "--consumer",
+            "pi:cfg",
+            "--same-chat-wake",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    ));
+    let att_cfg_id = att_cfg["attachment_id"].as_str().unwrap().to_string();
+    assert!(
+        run_cli(
+            state,
+            &[
+                "events",
+                "publish",
+                "--consumer",
+                "pi:cfg",
+                "--idempotency-key",
+                "cfg-prop-1",
+                "--policy",
+                "wake_if_open",
+                "--kind",
+                "ci.completed",
+                "--occurred-at",
+                "2026-12-16T12:00:00Z",
+                "--subject-ref",
+                "opaque:cfg",
+                "--summary",
+                "Config test",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    // Even though default config.json enabled allow_wake_without_draft_guard above,
+    // passing `--config custom-profile.json` (which has no policy) MUST defer!
+    let def_custom = run_cli(
+        state,
+        &[
+            "--config",
+            custom_cfg_str,
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_cfg_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "pi:cfg",
+            "--json",
+        ],
+        None,
+    );
+    assert!(def_custom.status.success());
+    assert_eq!(
+        parse_stdout_json(&def_custom)["defer_reason"],
+        "draft_detection_unavailable"
+    );
+    // Setting the policy in custom-profile.json enables claim under `--config custom-profile.json`!
+    assert!(
+        run_cli(
+            state,
+            &[
+                "--config",
+                custom_cfg_str,
+                "config",
+                "set-wake-surface-policy",
+                "--harness",
+                "pi",
+                "--host-profile",
+                "default",
+                "--surface-mode",
+                "interactive_tui",
+                "--allow-wake-without-draft-guard",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    let cl_custom = run_cli(
+        state,
+        &[
+            "--config",
+            custom_cfg_str,
+            "wake",
+            "claim",
+            "--expected-incarnation",
+            &inc,
+            "--attachment-id",
+            &att_cfg_id,
+            "--binding-revision",
+            "1",
+            "--owner-epoch",
+            "1",
+            "--consumer",
+            "pi:cfg",
+            "--json",
+        ],
+        None,
+    );
+    assert!(cl_custom.status.success());
+    assert_eq!(parse_stdout_json(&cl_custom)["claimed"], true);
+}
+
+#[test]
+fn cli_multiprocess_concurrent_claim_race_and_sigkill_crash_matrix() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path();
+
+    let init = run_cli(state, &["init", "--json"], None);
+    assert!(init.status.success());
+    let inc = parse_stdout_json(&init)["store_incarnation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Multi-process concurrent wake claim race:
+    //    Two distinct sessions subscribed to a shared consumer race to claim one delivery.
+    let att1 = parse_stdout_json(&run_cli(
+        state,
+        &[
+            "session",
+            "attach",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "race-1",
+            "--consumer",
+            "shared:race",
+            "--same-chat-wake",
+            "--draft-detection",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    ));
+    let att2 = parse_stdout_json(&run_cli(
+        state,
+        &[
+            "session",
+            "attach",
+            "--harness",
+            "demo",
+            "--host-profile",
+            "default",
+            "--session-id",
+            "race-2",
+            "--consumer",
+            "shared:race",
+            "--same-chat-wake",
+            "--draft-detection",
+            "--local-readiness",
+            "ready",
+            "--lease-ttl",
+            "60",
+            "--json",
+        ],
+        None,
+    ));
+    let a1_id = att1["attachment_id"].as_str().unwrap().to_string();
+    let a2_id = att2["attachment_id"].as_str().unwrap().to_string();
+
+    assert!(
+        run_cli(
+            state,
+            &[
+                "events",
+                "publish",
+                "--consumer",
+                "shared:race",
+                "--idempotency-key",
+                "race-evt-1",
+                "--policy",
+                "wake_if_open",
+                "--kind",
+                "ci.completed",
+                "--occurred-at",
+                "2026-12-16T12:00:00Z",
+                "--subject-ref",
+                "opaque:race-1",
+                "--summary",
+                "Race event",
+                "--json",
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Spawn two `agent-wake wake claim` child processes simultaneously against the same state dir.
+    let spawn_claim = |att_id: &str| {
+        Command::new(bin())
+            .arg("--state-dir")
+            .arg(state)
+            .args([
+                "wake",
+                "claim",
+                "--expected-incarnation",
+                &inc,
+                "--attachment-id",
+                att_id,
+                "--binding-revision",
+                "1",
+                "--owner-epoch",
+                "1",
+                "--consumer",
+                "shared:race",
+                "--json",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn concurrent claim")
+    };
+    let c1 = spawn_claim(&a1_id);
+    let c2 = spawn_claim(&a2_id);
+    let o1 = c1.wait_with_output().unwrap();
+    let o2 = c2.wait_with_output().unwrap();
+    assert!(
+        o1.status.success(),
+        "c1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "c2 failed: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    let j1 = parse_stdout_json(&o1);
+    let j2 = parse_stdout_json(&o2);
+    let claimed_count = [j1["claimed"].as_bool(), j2["claimed"].as_bool()]
+        .into_iter()
+        .filter(|v| *v == Some(true))
+        .count();
+    assert_eq!(
+        claimed_count, 1,
+        "expected strictly one winner: j1={j1}, j2={j2}"
+    );
+
+    // 2. SIGKILL crash matrix (after mark_dispatching, and after report(admitted) before confirm):
+    for (label, report_admitted) in [("after-mark-dispatching", false), ("after-admitted", true)] {
+        let sess_id = format!("sigkill-{label}");
+        let consumer = format!("demo:{sess_id}");
+        let att = parse_stdout_json(&run_cli(
+            state,
+            &[
+                "session",
+                "attach",
+                "--harness",
+                "demo",
+                "--host-profile",
+                "default",
+                "--session-id",
+                &sess_id,
+                "--consumer",
+                &consumer,
+                "--same-chat-wake",
+                "--draft-detection",
+                "--local-readiness",
+                "ready",
+                "--lease-ttl",
+                "1",
+                "--json",
+            ],
+            None,
+        ));
+        let att_id = att["attachment_id"].as_str().unwrap().to_string();
+        assert!(
+            run_cli(
+                state,
+                &[
+                    "events",
+                    "publish",
+                    "--consumer",
+                    &consumer,
+                    "--idempotency-key",
+                    &format!("k-{label}"),
+                    "--policy",
+                    "wake_if_open",
+                    "--kind",
+                    "ci.completed",
+                    "--occurred-at",
+                    "2026-12-16T12:00:00Z",
+                    "--subject-ref",
+                    "opaque:crash",
+                    "--summary",
+                    "Crash test",
+                    "--json",
+                ],
+                None,
+            )
+            .status
+            .success()
+        );
+        let cl = parse_stdout_json(&run_cli(
+            state,
+            &[
+                "wake",
+                "claim",
+                "--expected-incarnation",
+                &inc,
+                "--attachment-id",
+                &att_id,
+                "--binding-revision",
+                "1",
+                "--owner-epoch",
+                "1",
+                "--consumer",
+                &consumer,
+                "--json",
+            ],
+            None,
+        ));
+        assert_eq!(cl["claimed"], true);
+        let attempt_id = cl["attempt_id"].as_str().unwrap().to_string();
+
+        // Run durable transition in a child process and SIGKILL it before confirmation.
+        let ready_file = tmp.path().join(format!("ready-{label}"));
+        let script = if report_admitted {
+            format!(
+                "\"{bin}\" --state-dir \"{state}\" wake mark-dispatching --expected-incarnation \"{inc}\" --attempt-id \"{attempt_id}\" --attachment-id \"{att_id}\" --binding-revision 1 --owner-epoch 1 --json >/dev/null && \
+                 \"{bin}\" --state-dir \"{state}\" wake report --expected-incarnation \"{inc}\" --attempt-id \"{attempt_id}\" --attachment-id \"{att_id}\" --binding-revision 1 --owner-epoch 1 --outcome admitted --observed-evidence host_enqueue_accepted --json >/dev/null && \
+                 touch \"{ready}\" && exec sleep 30",
+                bin = bin(),
+                state = state.display(),
+                ready = ready_file.display(),
+            )
+        } else {
+            format!(
+                "\"{bin}\" --state-dir \"{state}\" wake mark-dispatching --expected-incarnation \"{inc}\" --attempt-id \"{attempt_id}\" --attachment-id \"{att_id}\" --binding-revision 1 --owner-epoch 1 --json >/dev/null && \
+                 touch \"{ready}\" && exec sleep 30",
+                bin = bin(),
+                state = state.display(),
+                ready = ready_file.display(),
+            )
+        };
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn crash child");
+        for _ in 0..200 {
+            if ready_file.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            ready_file.exists(),
+            "child did not reach crash point for {label}"
+        );
+        // Hard SIGKILL via Child::kill() (sends SIGKILL on Unix).
+        child.kill().expect("SIGKILL child");
+        let _ = child.wait();
+
+        // Wait for the 1s owner lease to expire so the crashed owner's attempt reconciles to interrupted.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        // Fresh attachment fails closed with wake_interrupted_recovery_required (zero automatic retry).
+        let att_new = parse_stdout_json(&run_cli(
+            state,
+            &[
+                "session",
+                "attach",
+                "--harness",
+                "demo",
+                "--host-profile",
+                "default",
+                "--session-id",
+                &sess_id,
+                "--consumer",
+                &consumer,
+                "--same-chat-wake",
+                "--draft-detection",
+                "--local-readiness",
+                "ready",
+                "--lease-ttl",
+                "60",
+                "--json",
+            ],
+            None,
+        ));
+        let new_att_id = att_new["attachment_id"].as_str().unwrap().to_string();
+        let new_epoch = att_new["owner_epoch"].as_u64().unwrap().to_string();
+        let blocked = run_cli(
+            state,
+            &[
+                "wake",
+                "claim",
+                "--expected-incarnation",
+                &inc,
+                "--attachment-id",
+                &new_att_id,
+                "--binding-revision",
+                "1",
+                "--owner-epoch",
+                &new_epoch,
+                "--consumer",
+                &consumer,
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(blocked.status.code(), Some(1));
+        assert_eq!(
+            parse_stdout_json(&blocked)["error"]["code"],
+            "wake_interrupted_recovery_required"
+        );
+
+        // Explicit operator wake.recover(dismiss) clears the interrupted state without ACKing.
+        let rec = run_cli(
+            state,
+            &[
+                "wake",
+                "recover",
+                "--expected-incarnation",
+                &inc,
+                "--consumer",
+                &consumer,
+                "--attempt-id",
+                &attempt_id,
+                "--disposition",
+                "dismiss",
+                "--json",
+            ],
+            None,
+        );
+        assert!(rec.status.success());
+        assert_eq!(parse_stdout_json(&rec)["state"], "recovered_dismissed");
+    }
+}

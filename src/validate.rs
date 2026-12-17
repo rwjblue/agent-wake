@@ -422,3 +422,93 @@ pub fn parse_relative_duration(input: &str) -> Result<i64> {
 
 pub const FORBIDDEN_COMMAND_FIELDS: &[&str] =
     &["command", "shell", "exec", "argv", "script", "cmd"];
+
+pub fn validate_short_token(field: &str, value: &str, max_len: usize) -> Result<()> {
+    if value.is_empty() || value.len() > max_len || contains_ascii_control(value) {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "Invalid {}: must be 1..={} bytes with no ASCII control characters.",
+                field, max_len
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_consumer_id_list(consumer_ids: &[String]) -> Result<Vec<String>> {
+    use crate::model::MAX_ATTACH_CONSUMERS;
+    if consumer_ids.is_empty() || consumer_ids.len() > MAX_ATTACH_CONSUMERS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "consumer_ids must contain between 1 and {} consumer IDs.",
+                MAX_ATTACH_CONSUMERS
+            ),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(consumer_ids.len());
+    for cid in consumer_ids {
+        validate_consumer_id(cid)?;
+        if seen.insert(cid.clone()) {
+            out.push(cid.clone());
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_lease_ttl_seconds(ttl: Option<u64>) -> Result<u64> {
+    use crate::model::{DEFAULT_LEASE_TTL_SECONDS, MAX_LEASE_TTL_SECONDS};
+    let secs = ttl.unwrap_or(DEFAULT_LEASE_TTL_SECONDS);
+    if secs == 0 || secs > MAX_LEASE_TTL_SECONDS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "lease_ttl_seconds must be between 1 and {} (got {}).",
+                MAX_LEASE_TTL_SECONDS, secs
+            ),
+        ));
+    }
+    Ok(secs)
+}
+
+pub fn validate_claim_ttl_seconds(ttl: Option<u64>) -> Result<u64> {
+    use crate::model::{DEFAULT_CLAIM_TTL_SECONDS, MAX_CLAIM_TTL_SECONDS};
+    let secs = ttl.unwrap_or(DEFAULT_CLAIM_TTL_SECONDS);
+    if secs == 0 || secs > MAX_CLAIM_TTL_SECONDS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "claim_ttl_seconds must be between 1 and {} (got {}).",
+                MAX_CLAIM_TTL_SECONDS, secs
+            ),
+        ));
+    }
+    Ok(secs)
+}
+
+pub fn validate_confirmation_timeout_seconds(timeout: Option<u64>) -> Result<u64> {
+    use crate::model::{DEFAULT_CONFIRMATION_TIMEOUT_SECONDS, MAX_CONFIRMATION_TIMEOUT_SECONDS};
+    let secs = timeout.unwrap_or(DEFAULT_CONFIRMATION_TIMEOUT_SECONDS);
+    if secs == 0 || secs > MAX_CONFIRMATION_TIMEOUT_SECONDS {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "confirmation_timeout_seconds must be between 1 and {} (got {}).",
+                MAX_CONFIRMATION_TIMEOUT_SECONDS, secs
+            ),
+        ));
+    }
+    Ok(secs)
+}
+
+pub fn validate_confirmation_threshold(threshold: crate::model::ObservedEvidence) -> Result<()> {
+    if threshold < crate::model::ObservedEvidence::HostTurnStarted {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            "confirmation_threshold must be at least 'host_turn_started'; 'host_enqueue_accepted' is admission evidence only.",
+        ));
+    }
+    Ok(())
+}

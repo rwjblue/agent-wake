@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-use crate::config::{BoundCallerConfig, CallerContext, ProfileConfig, RegisteredProducerConfig};
+use crate::cli_wake::{self, SessionCommand, WakeCommand};
+use crate::config::{
+    BoundAdapterConfig, BoundCallerConfig, CallerContext, ProfileConfig, RegisteredProducerConfig,
+    WakeSurfacePolicyConfig,
+};
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::mcp::{McpCapabilities, McpServer};
@@ -65,7 +69,7 @@ pub struct CallerArgs {
         long,
         global = true,
         env = "AGENT_WAKE_AS_PRODUCER",
-        conflicts_with_all = ["as_bound_caller", "as_bound_consumer", "producer"]
+        conflicts_with_all = ["as_bound_caller", "as_bound_consumer", "as_bound_adapter", "producer"]
     )]
     pub as_producer: Option<String>,
 
@@ -74,16 +78,25 @@ pub struct CallerArgs {
         long,
         global = true,
         env = "AGENT_WAKE_AS_BOUND_CALLER",
-        conflicts_with_all = ["as_producer", "as_bound_consumer", "producer"]
+        conflicts_with_all = ["as_producer", "as_bound_consumer", "as_bound_adapter", "producer"]
     )]
     pub as_bound_caller: Option<String>,
+
+    /// Invoke under a locally configured bound harness adapter profile from config.json.
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_WAKE_AS_BOUND_ADAPTER",
+        conflicts_with_all = ["as_producer", "as_bound_caller", "as_bound_consumer", "producer"]
+    )]
+    pub as_bound_adapter: Option<String>,
 
     /// Invoke as a bound agent/MCP caller restricted to one consumer_id.
     #[arg(
         long,
         global = true,
         env = "AGENT_WAKE_BOUND_CONSUMER",
-        conflicts_with_all = ["as_producer", "as_bound_caller", "producer"]
+        conflicts_with_all = ["as_producer", "as_bound_caller", "as_bound_adapter", "producer"]
     )]
     pub as_bound_consumer: Option<String>,
 
@@ -143,6 +156,16 @@ pub enum Command {
     Scheduler {
         #[command(subcommand)]
         command: SchedulerCommand,
+    },
+    /// Manage host-neutral session ownership leases, heartbeats, rebinds, detaches, and stop pauses.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Execute fenced wake claim, dispatch, confirmation, recovery, and diagnostics operations.
+    Wake {
+        #[command(subcommand)]
+        command: WakeCommand,
     },
     /// Execute a single cli_direct v1 JSON wire request from stdin and write the v1 JSON response to stdout.
     Wire,
@@ -541,6 +564,38 @@ pub enum ConfigCommand {
         #[arg(long)]
         allow_resume_grants: bool,
     },
+    /// Register or update a local bound harness adapter profile (used with --as-bound-adapter).
+    SetBoundAdapter {
+        /// Local configuration name for this bound adapter.
+        name: String,
+        /// Harness name this adapter owns.
+        #[arg(long)]
+        harness: String,
+        /// Optional authorized consumer_id allowlist (repeatable; omit to allow all consumers on this harness).
+        #[arg(long = "allow-consumer")]
+        allowed_consumers: Vec<String>,
+        /// Optional pinned host_profile (requires --session-id).
+        #[arg(long)]
+        host_profile: Option<String>,
+        /// Optional pinned session_id (requires --host-profile).
+        #[arg(long)]
+        session_id: Option<String>,
+    },
+    /// Configure an operator-approved D2 draft-blind or headless-owned wake policy for (harness, host_profile, surface_mode).
+    SetWakeSurfacePolicy {
+        #[arg(long)]
+        harness: String,
+        #[arg(long)]
+        host_profile: String,
+        #[arg(long)]
+        surface_mode: String,
+        /// Explicitly allow interactive wakes on this surface even when draft_detection is false (D2 opt-in).
+        #[arg(long)]
+        allow_wake_without_draft_guard: bool,
+        /// Explicitly allow surface_visibility=headless_owned wakes on this surface.
+        #[arg(long)]
+        allow_headless_owned: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -629,6 +684,7 @@ fn raw_args_want_json(raw_args: &[std::ffi::OsString]) -> bool {
                     | "--config"
                     | "--as-producer"
                     | "--as-bound-caller"
+                    | "--as-bound-adapter"
                     | "--as-bound-consumer"
                     | "--bound-harness"
                     | "--bound-host-profile"
@@ -686,7 +742,7 @@ pub fn run(cli: Cli) -> ExitCode {
 }
 
 fn run_wire(cli: Cli) -> ExitCode {
-    let paths = match ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile) {
+    let mut paths = match ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile) {
         Ok(p) => p,
         Err(err) => {
             println!("{}", err.to_wire_response());
@@ -698,6 +754,9 @@ fn run_wire(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(cfg_path) = &cli.config {
+        paths.config_path = cfg_path.clone();
+    }
     let caller = match resolve_caller(&cli.caller, &paths, cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {
@@ -746,7 +805,7 @@ fn run_wire(cli: Cli) -> ExitCode {
 fn run_mcp(cli: Cli) -> ExitCode {
     // Stdout is strictly reserved for newline-delimited JSON-RPC 2.0 MCP frames.
     // All startup and transport diagnostics go exclusively to stderr.
-    let paths = match ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile) {
+    let mut paths = match ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile) {
         Ok(p) => p,
         Err(err) => {
             eprintln!(
@@ -757,6 +816,9 @@ fn run_mcp(cli: Cli) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(cfg_path) = &cli.config {
+        paths.config_path = cfg_path.clone();
+    }
     if cli.caller.as_producer.is_some() {
         let err = ApiError::new(
             ErrorCode::UnboundCaller,
@@ -809,7 +871,10 @@ struct CmdOutput {
 }
 
 fn execute(cli: Cli) -> Result<CmdOutput> {
-    let paths = ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile)?;
+    let mut paths = ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile)?;
+    if let Some(cfg_path) = &cli.config {
+        paths.config_path = cfg_path.clone();
+    }
     let caller = resolve_caller(&cli.caller, &paths, cli.config.as_deref())?;
     let now = Utc::now();
 
@@ -1356,6 +1421,99 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     );
                     Ok(CmdOutput { json, human })
                 }
+                ConfigCommand::SetBoundAdapter {
+                    name,
+                    harness,
+                    allowed_consumers,
+                    host_profile,
+                    session_id,
+                } => {
+                    let session_ref = match (host_profile, session_id) {
+                        (None, None) => None,
+                        (Some(hp), Some(sid)) => Some(SessionRef {
+                            harness: harness.clone(),
+                            host_profile: hp,
+                            session_id: sid,
+                        }),
+                        _ => {
+                            return Err(ApiError::new(
+                                ErrorCode::InvalidPayload,
+                                "Bound adapter session pinning requires both --host-profile and --session-id.",
+                            ));
+                        }
+                    };
+                    let allowed = if allowed_consumers.is_empty() {
+                        None
+                    } else {
+                        Some(allowed_consumers)
+                    };
+                    let mut cfg = ProfileConfig::load_optional(&config_path)?;
+                    cfg.bound_adapters.insert(
+                        name.clone(),
+                        BoundAdapterConfig {
+                            harness,
+                            allowed_consumers: allowed,
+                            session_ref,
+                        },
+                    );
+                    let mut save_paths = paths.clone();
+                    save_paths.config_path = config_path.clone();
+                    cfg.save_private(&save_paths)?;
+                    let json = serde_json::json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "ok": true,
+                        "bound_adapter": name,
+                        "config_path": config_path.display().to_string(),
+                    });
+                    let human = format!(
+                        "Saved bound adapter '{}' to {}\n",
+                        sanitize_for_display(&name),
+                        config_path.display()
+                    );
+                    Ok(CmdOutput { json, human })
+                }
+                ConfigCommand::SetWakeSurfacePolicy {
+                    harness,
+                    host_profile,
+                    surface_mode,
+                    allow_wake_without_draft_guard,
+                    allow_headless_owned,
+                } => {
+                    let mut cfg = ProfileConfig::load_optional(&config_path)?;
+                    cfg.wake_surface_policies.retain(|p| {
+                        !(p.harness == harness
+                            && p.host_profile == host_profile
+                            && p.surface_mode == surface_mode)
+                    });
+                    cfg.wake_surface_policies.push(WakeSurfacePolicyConfig {
+                        harness: harness.clone(),
+                        host_profile: host_profile.clone(),
+                        surface_mode: surface_mode.clone(),
+                        allow_wake_without_draft_guard,
+                        allow_headless_owned,
+                    });
+                    let mut save_paths = paths.clone();
+                    save_paths.config_path = config_path.clone();
+                    cfg.save_private(&save_paths)?;
+                    let json = serde_json::json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "ok": true,
+                        "harness": harness,
+                        "host_profile": host_profile,
+                        "surface_mode": surface_mode,
+                        "allow_wake_without_draft_guard": allow_wake_without_draft_guard,
+                        "allow_headless_owned": allow_headless_owned,
+                        "config_path": config_path.display().to_string(),
+                    });
+                    let human = format!(
+                        "Saved wake surface policy ({}/{}/{}) to {}\n",
+                        sanitize_for_display(&harness),
+                        sanitize_for_display(&host_profile),
+                        sanitize_for_display(&surface_mode),
+                        config_path.display()
+                    );
+                    Ok(CmdOutput { json, human })
+                }
             }
         }
         Command::Store { command } => {
@@ -1415,6 +1573,14 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     Ok(CmdOutput { json, human })
                 }
             }
+        }
+        Command::Session { command } => {
+            let (json, human) = cli_wake::run_session(&paths, &caller, command)?;
+            Ok(CmdOutput { json, human })
+        }
+        Command::Wake { command } => {
+            let (json, human) = cli_wake::run_wake(&paths, &caller, command)?;
+            Ok(CmdOutput { json, human })
         }
         Command::Wire | Command::Mcp => unreachable!("handled above"),
     }
@@ -1483,6 +1649,10 @@ fn resolve_caller(
     if let Some(bound_name) = &args.as_bound_caller {
         let cfg = ProfileConfig::load_optional(config_path)?;
         return CallerContext::from_bound_caller_config(&cfg, bound_name);
+    }
+    if let Some(adapter_name) = &args.as_bound_adapter {
+        let cfg = ProfileConfig::load_optional(config_path)?;
+        return CallerContext::from_bound_adapter_config(&cfg, adapter_name);
     }
     if let Some(consumer) = &args.as_bound_consumer {
         let session_ref = parse_optional_session_ref(

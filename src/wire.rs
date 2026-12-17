@@ -6,15 +6,30 @@ use crate::config::CallerContext;
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::model::{
+    AttachMode, Capabilities, ClearStopSource, ConfirmationCorrelation, DEFAULT_DIAGNOSTICS_LIMIT,
     DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
-    ExpireSpec, MAX_ACK_BATCH, MAX_INBOX_LIMIT, MAX_SAFE_INT, MAX_TIMER_LIST_LIMIT,
-    PROTOCOL_VERSION, Policy, PublishInput, ScheduleSpec, ScheduleTimerInput, SessionRef,
-    TargetScope, TimerPayloadInput, TimerState,
+    ExpireSpec, HelloResponse, LocalReadiness, MAX_ACK_BATCH, MAX_DIAGNOSTICS_LIMIT,
+    MAX_INBOX_LIMIT, MAX_SAFE_INT, MAX_TIMER_LIST_LIMIT, ObservedEvidence, PROTOCOL_VERSION,
+    Policy, PublishInput, RecoverDisposition, SCHEMA_VERSION, ScheduleSpec, ScheduleTimerInput,
+    SessionAttachRequest, SessionDetachRequest, SessionHeartbeatRequest, SessionRebindRequest,
+    SessionRef, SurfaceVisibility, TargetScope, TimerPayloadInput, TimerState, TurnOutcome,
+    WakeClaimRequest, WakeConfirmRequest, WakeDeferRequest, WakeMarkDispatchingRequest,
+    WakeRecoverRequest, WakeReleaseUnsentRequest, WakeReportOutcome, WakeReportRequest,
+    WakeTurnSettledRequest,
 };
 use crate::paths::ProfilePaths;
 use crate::store::{self, InboxQuery};
 use crate::timers::{self, TimerListQuery};
 use crate::validate::{FORBIDDEN_COMMAND_FIELDS, sanitize_for_display, validate_wake_profile};
+use crate::wake::{self, DiagnosticsQuery};
+
+/// Identity of a connected RPC service instance for `hello` negotiation and
+/// `service_instance_id` fencing (`docs/protocol.md` §§3.1, 3.2).
+#[derive(Debug, Clone)]
+pub struct RpcServiceIdentity {
+    pub service_instance_id: String,
+    pub service_generation: u64,
+}
 
 /// Executes a single `cli_direct` v1 JSON wire frame against `expected_paths` using locally
 /// grounded `caller` authority and clock `now`.
@@ -30,9 +45,41 @@ pub fn dispatch_cli_direct_bytes(
     caller: &CallerContext,
     now: DateTime<Utc>,
 ) -> (Value, bool) {
-    match dispatch_inner(raw_request, expected_paths, caller, now) {
+    match dispatch_inner(raw_request, expected_paths, caller, now, None) {
         Ok(val) => (val, true),
         Err(err) => (err.to_wire_response(), false),
+    }
+}
+
+/// Executes a single `rpc_socket`-style JSON wire frame including `control: 1` `hello`
+/// negotiation and `service_instance_id` fencing (`docs/protocol.md` §§3.1, 3.2).
+pub fn dispatch_rpc_bytes(
+    raw_request: &[u8],
+    expected_paths: &ProfilePaths,
+    caller: &CallerContext,
+    now: DateTime<Utc>,
+    service: &RpcServiceIdentity,
+) -> (Value, bool) {
+    let is_control = parse_strict_json_bytes(raw_request)
+        .ok()
+        .and_then(|v| v.as_object().and_then(|m| m.get("control").cloned()))
+        .is_some();
+    match dispatch_inner(raw_request, expected_paths, caller, now, Some(service)) {
+        Ok(val) => (val, true),
+        Err(err) => {
+            if is_control {
+                (
+                    serde_json::json!({
+                        "control": 1,
+                        "ok": false,
+                        "error": err.to_wire_response()["error"],
+                    }),
+                    false,
+                )
+            } else {
+                (err.to_wire_response(), false)
+            }
+        }
     }
 }
 
@@ -41,6 +88,7 @@ fn dispatch_inner(
     expected_paths: &ProfilePaths,
     caller: &CallerContext,
     now: DateTime<Utc>,
+    service: Option<&RpcServiceIdentity>,
 ) -> Result<Value> {
     let val = parse_strict_json_bytes(raw_request)?;
     let obj = val.as_object().ok_or_else(|| {
@@ -68,6 +116,33 @@ fn dispatch_inner(
         }
     }
 
+    if let Some(ctrl_val) = obj.get("control") {
+        let ctrl = parse_safe_u64(ctrl_val, "control")?;
+        if ctrl != 1 {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedProtocolVersion,
+                format!("Unsupported control frame version {}.", ctrl),
+            ));
+        }
+        let op = require_str(obj, "op")?;
+        if op != "hello" {
+            return Err(ApiError::new(
+                ErrorCode::UnsupportedFeature,
+                format!(
+                    "Unsupported control operation '{}'.",
+                    sanitize_for_display(op)
+                ),
+            ));
+        }
+        let svc = service.ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::UnsupportedFeature,
+                "Control 'hello' is only supported on RPC transport.",
+            )
+        })?;
+        return handle_hello(obj, expected_paths, caller, svc);
+    }
+
     let proto = require_u64(obj, "protocol_version")?;
     if proto != PROTOCOL_VERSION {
         return Err(ApiError::new(
@@ -82,6 +157,26 @@ fn dispatch_inner(
             "max_supported_version": PROTOCOL_VERSION,
         })));
     }
+
+    let mut cleaned_obj = obj.clone();
+    if let Some(svc) = service {
+        let req_inst = require_str(obj, "service_instance_id")?;
+        if req_inst != svc.service_instance_id {
+            return Err(ApiError::new(
+                ErrorCode::ServiceInstanceMismatch,
+                format!(
+                    "Request targeted daemon instance '{}', but connected instance is '{}'. Re-run hello handshake.",
+                    sanitize_for_display(req_inst),
+                    sanitize_for_display(&svc.service_instance_id),
+                ),
+            )
+            .with_details(serde_json::json!({
+                "actual_service_instance_id": svc.service_instance_id,
+            })));
+        }
+        cleaned_obj.remove("service_instance_id");
+    }
+    let obj = &cleaned_obj;
 
     let op = require_str(obj, "op")?;
     let wake_profile = require_str(obj, "wake_profile")?;
@@ -316,6 +411,449 @@ fn dispatch_inner(
             let expected = require_str(obj, "expected_store_incarnation_id")?;
             let timer_id = require_str(obj, "timer_id")?;
             let resp = timers::cancel(paths, caller, expected, timer_id, now)?;
+            to_value(resp)
+        }
+        "session.attach" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "session_ref",
+                    "consumer_ids",
+                    "attach_mode",
+                    "continuity_token",
+                    "handoff_token",
+                    "surface_mode",
+                    "surface_visibility",
+                    "capabilities",
+                    "local_readiness",
+                    "guard_reason",
+                    "lease_ttl_seconds",
+                ],
+            )?;
+            let req = parse_session_attach_req(obj)?;
+            let resp = wake::session_attach(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "session.heartbeat" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "request_ownership",
+                    "local_readiness",
+                    "guard_reason",
+                    "surface_visibility",
+                    "lease_ttl_seconds",
+                ],
+            )?;
+            let req = SessionHeartbeatRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                request_ownership: optional_bool(obj, "request_ownership")?.unwrap_or(false),
+                local_readiness: match optional_str(obj, "local_readiness")? {
+                    Some(s) => Some(LocalReadiness::from_str(s)?),
+                    None => None,
+                },
+                guard_reason: optional_str(obj, "guard_reason")?.map(str::to_string),
+                surface_visibility: match optional_str(obj, "surface_visibility")? {
+                    Some(s) => Some(SurfaceVisibility::from_str(s)?),
+                    None => None,
+                },
+                lease_ttl_seconds: optional_u64(obj, "lease_ttl_seconds")?,
+            };
+            let resp = wake::session_heartbeat(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "session.rebind" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "consumer_ids",
+                    "requires_reopen",
+                ],
+            )?;
+            let req = SessionRebindRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                consumer_ids: require_string_array(obj, "consumer_ids")?,
+                requires_reopen: optional_bool(obj, "requires_reopen")?.unwrap_or(false),
+            };
+            let resp = wake::session_rebind(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "session.detach" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "reason",
+                ],
+            )?;
+            let req = SessionDetachRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                reason: optional_str(obj, "reason")?.map(str::to_string),
+            };
+            let resp = wake::session_detach(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "session.stop" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "session_ref",
+                    "reason",
+                ],
+            )?;
+            let expected = require_str(obj, "expected_store_incarnation_id")?;
+            let sr = require_session_ref(obj, "session_ref")?;
+            let reason = optional_str(obj, "reason")?;
+            let resp = wake::session_stop(paths, caller, expected, &sr, reason, now)?;
+            to_value(resp)
+        }
+        "session.clear_stop" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "session_ref",
+                    "source",
+                ],
+            )?;
+            let expected = require_str(obj, "expected_store_incarnation_id")?;
+            let sr = require_session_ref(obj, "session_ref")?;
+            let source = ClearStopSource::from_str(require_str(obj, "source")?)?;
+            let resp = wake::session_clear_stop(paths, caller, expected, &sr, source, now)?;
+            to_value(resp)
+        }
+        "wake.claim" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "consumer_id",
+                    "occurrence_id",
+                    "local_readiness",
+                    "guard_reason",
+                    "claim_ttl_seconds",
+                ],
+            )?;
+            let req = WakeClaimRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                consumer_id: require_str(obj, "consumer_id")?.to_string(),
+                occurrence_id: optional_str(obj, "occurrence_id")?.map(str::to_string),
+                local_readiness: match optional_str(obj, "local_readiness")? {
+                    Some(s) => Some(LocalReadiness::from_str(s)?),
+                    None => None,
+                },
+                guard_reason: optional_str(obj, "guard_reason")?.map(str::to_string),
+                claim_ttl_seconds: optional_u64(obj, "claim_ttl_seconds")?,
+            };
+            let resp = wake::wake_claim(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.defer" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "consumer_id",
+                    "reason",
+                ],
+            )?;
+            let req = WakeDeferRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                consumer_id: require_str(obj, "consumer_id")?.to_string(),
+                reason: require_str(obj, "reason")?.to_string(),
+            };
+            let resp = wake::wake_defer(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.mark_dispatching" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attempt_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                ],
+            )?;
+            let req = WakeMarkDispatchingRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+            };
+            let resp = wake::wake_mark_dispatching(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.release_unsent" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attempt_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "reason",
+                ],
+            )?;
+            let req = WakeReleaseUnsentRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                reason: require_str(obj, "reason")?.to_string(),
+            };
+            let resp = wake::wake_release_unsent(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.report" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attempt_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "outcome",
+                    "observed_evidence",
+                    "host_ref",
+                    "error_code",
+                    "reason",
+                    "stop_session",
+                ],
+            )?;
+            let req = WakeReportRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                outcome: WakeReportOutcome::from_str(require_str(obj, "outcome")?)?,
+                observed_evidence: match optional_str(obj, "observed_evidence")? {
+                    Some(s) => Some(ObservedEvidence::from_str(s)?),
+                    None => None,
+                },
+                host_ref: optional_str(obj, "host_ref")?.map(str::to_string),
+                error_code: optional_str(obj, "error_code")?.map(str::to_string),
+                reason: optional_str(obj, "reason")?.map(str::to_string),
+                stop_session: optional_bool(obj, "stop_session")?.unwrap_or(false),
+            };
+            let resp = wake::wake_report(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.confirm" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attempt_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "observed_evidence",
+                    "correlation",
+                ],
+            )?;
+            let corr_obj = obj
+                .get("correlation")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        "Missing or non-object required field 'correlation'.",
+                    )
+                })?;
+            reject_unknown_fields(corr_obj, &["session_id", "wake_nonce", "host_turn_id"])?;
+            let req = WakeConfirmRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                observed_evidence: ObservedEvidence::from_str(require_str(
+                    obj,
+                    "observed_evidence",
+                )?)?,
+                correlation: ConfirmationCorrelation {
+                    session_id: require_str(corr_obj, "session_id")?.to_string(),
+                    wake_nonce: optional_str(corr_obj, "wake_nonce")?.map(str::to_string),
+                    host_turn_id: optional_str(corr_obj, "host_turn_id")?.map(str::to_string),
+                },
+            };
+            let resp = wake::wake_confirm(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.turn_settled" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "attempt_id",
+                    "attachment_id",
+                    "binding_revision",
+                    "owner_epoch",
+                    "turn_outcome",
+                    "reason",
+                ],
+            )?;
+            let req = WakeTurnSettledRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                attachment_id: require_str(obj, "attachment_id")?.to_string(),
+                binding_revision: require_u64(obj, "binding_revision")?,
+                owner_epoch: require_u64(obj, "owner_epoch")?,
+                turn_outcome: TurnOutcome::from_str(require_str(obj, "turn_outcome")?)?,
+                reason: optional_str(obj, "reason")?.map(str::to_string),
+            };
+            let resp = wake::wake_turn_settled(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.recover" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "expected_store_incarnation_id",
+                    "consumer_id",
+                    "attempt_id",
+                    "disposition",
+                    "verified_old_sender_stopped",
+                ],
+            )?;
+            let req = WakeRecoverRequest {
+                expected_store_incarnation_id: require_str(obj, "expected_store_incarnation_id")?
+                    .to_string(),
+                consumer_id: require_str(obj, "consumer_id")?.to_string(),
+                attempt_id: require_str(obj, "attempt_id")?.to_string(),
+                disposition: RecoverDisposition::from_str(require_str(obj, "disposition")?)?,
+                verified_old_sender_stopped: optional_bool(obj, "verified_old_sender_stopped")?
+                    .unwrap_or(false),
+            };
+            let resp = wake::wake_recover(paths, caller, &req, now)?;
+            to_value(resp)
+        }
+        "wake.diagnostics" => {
+            reject_unknown_fields(
+                obj,
+                &[
+                    "protocol_version",
+                    "op",
+                    "wake_profile",
+                    "consumer_id",
+                    "session_ref",
+                    "limit",
+                ],
+            )?;
+            let limit = match optional_u64(obj, "limit")? {
+                Some(n) => {
+                    if n == 0 || n > MAX_DIAGNOSTICS_LIMIT as u64 {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Field 'limit' must be between 1 and {}.",
+                                MAX_DIAGNOSTICS_LIMIT
+                            ),
+                        ));
+                    }
+                    n as usize
+                }
+                None => DEFAULT_DIAGNOSTICS_LIMIT,
+            };
+            let query = DiagnosticsQuery {
+                consumer_id: optional_str(obj, "consumer_id")?.map(str::to_string),
+                session_ref: parse_optional_session_ref_val(obj.get("session_ref"))?,
+                limit: Some(limit),
+            };
+            let resp = wake::wake_diagnostics(paths, caller, &query, now)?;
             to_value(resp)
         }
         "events.follow" => Err(ApiError::new(
@@ -735,6 +1273,178 @@ pub(crate) fn require_delivery_id_array(obj: &Map<String, Value>, key: &str) -> 
         ids.push(id);
     }
     Ok(ids)
+}
+
+fn handle_hello(
+    obj: &Map<String, Value>,
+    paths: &ProfilePaths,
+    caller: &CallerContext,
+    svc: &RpcServiceIdentity,
+) -> Result<Value> {
+    reject_unknown_fields(
+        obj,
+        &["control", "op", "client", "supported_protocol_versions"],
+    )?;
+    let versions = obj
+        .get("supported_protocol_versions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Missing or non-array required field 'supported_protocol_versions'.",
+            )
+        })?;
+    let mut parsed_versions = Vec::with_capacity(versions.len());
+    for v in versions {
+        parsed_versions.push(parse_safe_u64(v, "supported_protocol_versions")?);
+    }
+    if !parsed_versions.contains(&PROTOCOL_VERSION) {
+        let req_desc = parsed_versions
+            .first()
+            .map(u64::to_string)
+            .unwrap_or_else(|| "none".to_string());
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedProtocolVersion,
+            format!(
+                "Client requires protocol version {}; service supports [{}..{}]. Store left untouched.",
+                req_desc, PROTOCOL_VERSION, PROTOCOL_VERSION
+            ),
+        )
+        .with_details(serde_json::json!({
+            "min_supported_version": PROTOCOL_VERSION,
+            "max_supported_version": PROTOCOL_VERSION,
+        })));
+    }
+    let st = store::status(paths, caller)?;
+    let resp = HelloResponse {
+        control: 1,
+        ok: true,
+        protocol_version: PROTOCOL_VERSION,
+        min_supported_version: PROTOCOL_VERSION,
+        max_supported_version: PROTOCOL_VERSION,
+        service_instance_id: svc.service_instance_id.clone(),
+        service_generation: svc.service_generation,
+        schema_version: st.schema_version.flatten().unwrap_or(SCHEMA_VERSION),
+        store_incarnation_id: st.store_incarnation_id.flatten(),
+        dedupe_retained_since: st.dedupe_retained_since.flatten(),
+        store_health: st.store_health,
+        daemon_phase: st.daemon_phase,
+        features: vec![
+            "inbox_paging".to_string(),
+            "one_shot_timers".to_string(),
+            "wake_leases".to_string(),
+        ],
+    };
+    to_value(resp)
+}
+
+fn parse_session_attach_req(obj: &Map<String, Value>) -> Result<SessionAttachRequest> {
+    let session_ref = require_session_ref(obj, "session_ref")?;
+    let consumer_ids = require_string_array(obj, "consumer_ids")?;
+    let attach_mode = match optional_str(obj, "attach_mode")? {
+        Some(s) => AttachMode::from_str(s)?,
+        None => AttachMode::OrdinaryReopen,
+    };
+    let surface_mode = optional_str(obj, "surface_mode")?
+        .unwrap_or("interactive_tui")
+        .to_string();
+    let surface_visibility = match optional_str(obj, "surface_visibility")? {
+        Some(s) => SurfaceVisibility::from_str(s)?,
+        None => SurfaceVisibility::ActiveView,
+    };
+    let capabilities = match obj.get("capabilities") {
+        None | Some(Value::Null) => Capabilities::default(),
+        Some(Value::Object(m)) => {
+            reject_unknown_fields(
+                m,
+                &[
+                    "pull",
+                    "notify_passive",
+                    "notify_next_turn",
+                    "same_chat_wake",
+                    "closed_session_resume",
+                    "draft_detection",
+                    "confirmation_threshold",
+                ],
+            )?;
+            let def = Capabilities::default();
+            Capabilities {
+                pull: optional_bool(m, "pull")?.unwrap_or(def.pull),
+                notify_passive: optional_bool(m, "notify_passive")?.unwrap_or(def.notify_passive),
+                notify_next_turn: optional_bool(m, "notify_next_turn")?
+                    .unwrap_or(def.notify_next_turn),
+                same_chat_wake: optional_bool(m, "same_chat_wake")?.unwrap_or(def.same_chat_wake),
+                closed_session_resume: optional_bool(m, "closed_session_resume")?
+                    .unwrap_or(def.closed_session_resume),
+                draft_detection: optional_bool(m, "draft_detection")?
+                    .unwrap_or(def.draft_detection),
+                confirmation_threshold: match optional_str(m, "confirmation_threshold")? {
+                    Some(s) => ObservedEvidence::from_str(s)?,
+                    None => def.confirmation_threshold,
+                },
+            }
+        }
+        Some(_) => {
+            return Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Field 'capabilities' must be a JSON object.",
+            ));
+        }
+    };
+    let local_readiness = match optional_str(obj, "local_readiness")? {
+        Some(s) => LocalReadiness::from_str(s)?,
+        None => LocalReadiness::Unknown,
+    };
+    Ok(SessionAttachRequest {
+        expected_store_incarnation_id: optional_str(obj, "expected_store_incarnation_id")?
+            .map(str::to_string),
+        session_ref,
+        consumer_ids,
+        attach_mode,
+        continuity_token: optional_str(obj, "continuity_token")?.map(str::to_string),
+        handoff_token: optional_str(obj, "handoff_token")?.map(str::to_string),
+        surface_mode,
+        surface_visibility,
+        capabilities,
+        local_readiness,
+        guard_reason: optional_str(obj, "guard_reason")?.map(str::to_string),
+        lease_ttl_seconds: optional_u64(obj, "lease_ttl_seconds")?,
+    })
+}
+
+fn require_session_ref(obj: &Map<String, Value>, key: &str) -> Result<SessionRef> {
+    let val = obj.get(key).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!("Missing required object field '{}'.", key),
+        )
+    })?;
+    parse_optional_session_ref_val(Some(val))?.ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!("Field '{}' must be a session_ref object.", key),
+        )
+    })
+}
+
+fn require_string_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    let arr = obj.get(key).and_then(|v| v.as_array()).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!("Missing or non-array required field '{}'.", key),
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!("Field '{}' must contain only strings.", key),
+            )
+        })?;
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 fn to_value<T: serde::Serialize>(val: T) -> Result<Value> {

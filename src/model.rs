@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{ApiError, ErrorCode};
 
 pub const PROTOCOL_VERSION: u64 = 1;
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 pub const MIN_READABLE_SCHEMA_VERSION: i32 = 1;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991; // 2^53 - 1
 pub const MIN_DEDUPE_RETENTION_DAYS: i64 = 30;
@@ -21,6 +22,15 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_JSON_DEPTH: usize = 16;
 pub const UPDATING_RETRY_AFTER_MS: u64 = 500;
 pub const RESERVED_NAMESPACE_PREFIX: &str = "agent-wake:";
+pub const DEFAULT_LEASE_TTL_SECONDS: u64 = 30;
+pub const MAX_LEASE_TTL_SECONDS: u64 = 3600;
+pub const DEFAULT_CLAIM_TTL_SECONDS: u64 = 15;
+pub const MAX_CLAIM_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_CONFIRMATION_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_CONFIRMATION_TIMEOUT_SECONDS: u64 = 3600;
+pub const MAX_ATTACH_CONSUMERS: usize = 64;
+pub const DEFAULT_DIAGNOSTICS_LIMIT: usize = 50;
+pub const MAX_DIAGNOSTICS_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -673,4 +683,923 @@ pub struct CancelTimerResponse {
     pub occurrence_id: String,
     pub state: TimerState,
     pub settled_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachMode {
+    OrdinaryReopen,
+    Reconnect,
+    ResumeHandoff,
+}
+
+impl AttachMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OrdinaryReopen => "ordinary_reopen",
+            Self::Reconnect => "reconnect",
+            Self::ResumeHandoff => "resume_handoff",
+        }
+    }
+}
+
+impl FromStr for AttachMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ordinary_reopen" => Ok(Self::OrdinaryReopen),
+            "reconnect" => Ok(Self::Reconnect),
+            "resume_handoff" => Ok(Self::ResumeHandoff),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid attach_mode '{}'; expected ordinary_reopen, reconnect, or resume_handoff.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceVisibility {
+    ActiveView,
+    BackgroundTab,
+    HeadlessOwned,
+    ServerOnly,
+}
+
+impl SurfaceVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveView => "active_view",
+            Self::BackgroundTab => "background_tab",
+            Self::HeadlessOwned => "headless_owned",
+            Self::ServerOnly => "server_only",
+        }
+    }
+
+    pub fn is_wake_eligible(self) -> bool {
+        matches!(self, Self::ActiveView | Self::HeadlessOwned)
+    }
+}
+
+impl FromStr for SurfaceVisibility {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "active_view" => Ok(Self::ActiveView),
+            "background_tab" => Ok(Self::BackgroundTab),
+            "headless_owned" => Ok(Self::HeadlessOwned),
+            "server_only" => Ok(Self::ServerOnly),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid surface_visibility '{}'; expected active_view, background_tab, headless_owned, or server_only.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedEvidence {
+    HostEnqueueAccepted = 1,
+    HostTurnStarted = 2,
+    PayloadMarkerObserved = 3,
+    ProviderResponseObserved = 4,
+}
+
+impl ObservedEvidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HostEnqueueAccepted => "host_enqueue_accepted",
+            Self::HostTurnStarted => "host_turn_started",
+            Self::PayloadMarkerObserved => "payload_marker_observed",
+            Self::ProviderResponseObserved => "provider_response_observed",
+        }
+    }
+}
+
+impl fmt::Display for ObservedEvidence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ObservedEvidence {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "host_enqueue_accepted" => Ok(Self::HostEnqueueAccepted),
+            "host_turn_started" => Ok(Self::HostTurnStarted),
+            "payload_marker_observed" => Ok(Self::PayloadMarkerObserved),
+            "provider_response_observed" => Ok(Self::ProviderResponseObserved),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid observed_evidence '{}'; expected host_enqueue_accepted, host_turn_started, payload_marker_observed, or provider_response_observed.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalReadiness {
+    #[default]
+    Unknown,
+    Ready,
+    Busy,
+    Draft,
+    WaitingApproval,
+    UiPrompt,
+    QueuedInput,
+    Preflight,
+    StagedRevert,
+    HostReserved,
+    Cooldown,
+    DraftUnknown,
+}
+
+impl LocalReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Ready => "ready",
+            Self::Busy => "busy",
+            Self::Draft => "draft",
+            Self::WaitingApproval => "waiting_approval",
+            Self::UiPrompt => "ui_prompt",
+            Self::QueuedInput => "queued_input",
+            Self::Preflight => "preflight",
+            Self::StagedRevert => "staged_revert",
+            Self::HostReserved => "host_reserved",
+            Self::Cooldown => "cooldown",
+            Self::DraftUnknown => "draft_unknown",
+        }
+    }
+}
+
+impl fmt::Display for LocalReadiness {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for LocalReadiness {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "unknown" => Ok(Self::Unknown),
+            "ready" => Ok(Self::Ready),
+            "busy" => Ok(Self::Busy),
+            "draft" => Ok(Self::Draft),
+            "waiting_approval" => Ok(Self::WaitingApproval),
+            "ui_prompt" => Ok(Self::UiPrompt),
+            "queued_input" => Ok(Self::QueuedInput),
+            "preflight" => Ok(Self::Preflight),
+            "staged_revert" => Ok(Self::StagedRevert),
+            "host_reserved" => Ok(Self::HostReserved),
+            "cooldown" => Ok(Self::Cooldown),
+            "draft_unknown" => Ok(Self::DraftUnknown),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid local_readiness '{}'.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLeaseRole {
+    Owner,
+    Standby,
+}
+
+impl SessionLeaseRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Standby => "standby",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    Claimed,
+    Dispatching,
+    Admitted,
+    Confirmed,
+    Deferred,
+    Dropped,
+    Unconfirmed,
+    Interrupted,
+    RecoveredDismissed,
+    RecoveredRetried,
+    Failed,
+}
+
+impl AttemptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claimed => "claimed",
+            Self::Dispatching => "dispatching",
+            Self::Admitted => "admitted",
+            Self::Confirmed => "confirmed",
+            Self::Deferred => "deferred",
+            Self::Dropped => "dropped",
+            Self::Unconfirmed => "unconfirmed",
+            Self::Interrupted => "interrupted",
+            Self::RecoveredDismissed => "recovered_dismissed",
+            Self::RecoveredRetried => "recovered_retried",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_in_flight(self) -> bool {
+        matches!(self, Self::Claimed | Self::Dispatching | Self::Admitted)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Confirmed
+                | Self::Deferred
+                | Self::Dropped
+                | Self::Unconfirmed
+                | Self::RecoveredDismissed
+                | Self::RecoveredRetried
+                | Self::Failed
+        )
+    }
+}
+
+impl fmt::Display for AttemptState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AttemptState {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "claimed" => Ok(Self::Claimed),
+            "dispatching" => Ok(Self::Dispatching),
+            "admitted" => Ok(Self::Admitted),
+            "confirmed" => Ok(Self::Confirmed),
+            "deferred" => Ok(Self::Deferred),
+            "dropped" => Ok(Self::Dropped),
+            "unconfirmed" => Ok(Self::Unconfirmed),
+            "interrupted" => Ok(Self::Interrupted),
+            "recovered_dismissed" => Ok(Self::RecoveredDismissed),
+            "recovered_retried" => Ok(Self::RecoveredRetried),
+            "failed" => Ok(Self::Failed),
+            _ => Err(ApiError::new(
+                ErrorCode::CorruptStore,
+                format!("Invalid attempt state '{}' in store.", s),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Failed,
+    Aborted,
+    Unknown,
+}
+
+impl TurnOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl FromStr for TurnOutcome {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "aborted" => Ok(Self::Aborted),
+            "unknown" => Ok(Self::Unknown),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid turn_outcome '{}'; expected completed, failed, aborted, or unknown.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReportOutcome {
+    Admitted,
+    Dropped,
+    Failed,
+    Unconfirmed,
+}
+
+impl FromStr for WakeReportOutcome {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "admitted" => Ok(Self::Admitted),
+            "dropped" => Ok(Self::Dropped),
+            "failed" => Ok(Self::Failed),
+            "unconfirmed" => Ok(Self::Unconfirmed),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid wake.report outcome '{}'; expected admitted, dropped, failed, or unconfirmed.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverDisposition {
+    Dismiss,
+    Retry,
+}
+
+impl FromStr for RecoverDisposition {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "dismiss" => Ok(Self::Dismiss),
+            "retry" => Ok(Self::Retry),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid disposition '{}'; expected dismiss or retry.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearStopSource {
+    HumanTurn,
+    OperatorClear,
+}
+
+impl FromStr for ClearStopSource {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "human_turn" => Ok(Self::HumanTurn),
+            "operator_clear" => Ok(Self::OperatorClear),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid clear_stop source '{}'; expected human_turn or operator_clear.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    #[serde(default = "default_true")]
+    pub pull: bool,
+    #[serde(default)]
+    pub notify_passive: bool,
+    #[serde(default)]
+    pub notify_next_turn: bool,
+    #[serde(default)]
+    pub same_chat_wake: bool,
+    #[serde(default)]
+    pub closed_session_resume: bool,
+    #[serde(default)]
+    pub draft_detection: bool,
+    #[serde(default = "default_confirmation_threshold")]
+    pub confirmation_threshold: ObservedEvidence,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_confirmation_threshold() -> ObservedEvidence {
+    ObservedEvidence::HostTurnStarted
+}
+
+impl Default for Capabilities {
+    /// Fail-closed passive defaults (`docs/protocol.md` D2): an attachment that declares no
+    /// capabilities is pull-only and never wake-eligible.
+    fn default() -> Self {
+        Self {
+            pull: true,
+            notify_passive: false,
+            notify_next_turn: false,
+            same_chat_wake: false,
+            closed_session_resume: false,
+            draft_detection: false,
+            confirmation_threshold: ObservedEvidence::HostTurnStarted,
+        }
+    }
+}
+
+impl Capabilities {
+    /// Convenience preset for an interactive host declaring both `same_chat_wake` and
+    /// `draft_detection` with correlated payload-marker confirmation.
+    pub fn interactive_wake_capable() -> Self {
+        Self {
+            pull: true,
+            notify_passive: true,
+            notify_next_turn: false,
+            same_chat_wake: true,
+            closed_session_resume: false,
+            draft_detection: true,
+            confirmation_threshold: ObservedEvidence::PayloadMarkerObserved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsumerBaseline {
+    pub wake_baseline_id: u64,
+    pub cursor: u64,
+    pub unread_count: u64,
+    pub new_unread_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachRequest {
+    pub attach_mode: AttachMode,
+    pub session_ref: SessionRef,
+    pub consumer_ids: Vec<String>,
+    pub surface_mode: String,
+    pub surface_visibility: SurfaceVisibility,
+    pub capabilities: Capabilities,
+    pub local_readiness: LocalReadiness,
+    pub guard_reason: Option<String>,
+    pub continuity_token: Option<String>,
+    pub handoff_token: Option<String>,
+    pub expected_store_incarnation_id: Option<String>,
+    pub lease_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionAttachResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub continuity_token: String,
+    pub session_lease: SessionLeaseRole,
+    pub lease_expires_at: String,
+    pub session_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff_attempt_id: Option<String>,
+    pub baselines: BTreeMap<String, ConsumerBaseline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHeartbeatRequest {
+    pub expected_store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub request_ownership: bool,
+    pub local_readiness: Option<LocalReadiness>,
+    pub guard_reason: Option<String>,
+    pub surface_visibility: Option<SurfaceVisibility>,
+    pub lease_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHeartbeatResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub session_lease: SessionLeaseRole,
+    pub lease_expires_at: String,
+    pub local_readiness: LocalReadiness,
+    pub session_stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRebindRequest {
+    pub expected_store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub consumer_ids: Vec<String>,
+    pub requires_reopen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRebindResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub session_lease: SessionLeaseRole,
+    pub requires_reopen: bool,
+    pub baselines: BTreeMap<String, ConsumerBaseline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetachRequest {
+    pub expected_store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDetachResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub session_lease_released: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStopResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub session_ref: SessionRef,
+    pub session_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeClaimRequest {
+    pub expected_store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub consumer_id: String,
+    pub occurrence_id: Option<String>,
+    pub local_readiness: Option<LocalReadiness>,
+    pub guard_reason: Option<String>,
+    pub claim_ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeClaimResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub claimed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<AttemptState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_nonce: Option<String>,
+    pub delivery_ids: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeDeferRequest {
+    pub expected_store_incarnation_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub consumer_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeDeferResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub deferred: bool,
+    pub consumer_id: String,
+    pub reason: String,
+    pub pending_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeMarkDispatchingRequest {
+    pub expected_store_incarnation_id: String,
+    pub attempt_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeMarkDispatchingResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeReleaseUnsentRequest {
+    pub expected_store_incarnation_id: String,
+    pub attempt_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeReleaseUnsentResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    pub released_delivery_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeReportRequest {
+    pub expected_store_incarnation_id: String,
+    pub attempt_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub outcome: WakeReportOutcome,
+    pub observed_evidence: Option<ObservedEvidence>,
+    pub host_ref: Option<String>,
+    pub error_code: Option<String>,
+    pub reason: Option<String>,
+    pub stop_session: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeReportResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub released_delivery_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_delivery_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationCorrelation {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_turn_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeConfirmRequest {
+    pub expected_store_incarnation_id: String,
+    pub attempt_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub observed_evidence: ObservedEvidence,
+    pub correlation: ConfirmationCorrelation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeConfirmResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    pub confirmed_delivery_ids: Vec<u64>,
+    pub unread_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTurnSettledRequest {
+    pub expected_store_incarnation_id: String,
+    pub attempt_id: String,
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub owner_epoch: u64,
+    pub turn_outcome: TurnOutcome,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeTurnSettledResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    pub turn_outcome: TurnOutcome,
+    pub unread_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRecoverRequest {
+    pub expected_store_incarnation_id: String,
+    pub consumer_id: String,
+    pub attempt_id: String,
+    pub disposition: RecoverDisposition,
+    pub verified_old_sender_stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRecoverResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub attempt_id: String,
+    pub state: AttemptState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_delivery_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requeued_delivery_ids: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeHandoffSeed {
+    pub attempt_id: String,
+    pub owner_epoch: u64,
+    pub handoff_token: String,
+    pub wake_nonce: String,
+    pub delivery_ids: Vec<u64>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDiagnostic {
+    pub attachment_id: String,
+    pub binding_revision: u64,
+    pub role: SessionLeaseRole,
+    pub surface_mode: String,
+    pub surface_visibility: SurfaceVisibility,
+    pub local_readiness: LocalReadiness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_reason: Option<String>,
+    pub requires_reopen: bool,
+    pub lease_expires_at: String,
+    pub consumer_baselines: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptSummaryDiagnostic {
+    pub attempt_id: String,
+    pub state: AttemptState,
+    pub attachment_id: String,
+    pub consumer_id: String,
+    pub owner_epoch: u64,
+    pub delivery_ids: Vec<u64>,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatched_at: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastConfirmationDiagnostic {
+    pub attempt_id: String,
+    pub consumer_id: String,
+    pub attachment_id: String,
+    pub delivery_ids: Vec<u64>,
+    pub observed_evidence: ObservedEvidence,
+    pub confirmed_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_outcome: Option<TurnOutcome>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDiagnostic {
+    pub session_ref: SessionRef,
+    pub owner_epoch: u64,
+    pub owner_attachment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_lease_expires_at: Option<String>,
+    pub owner_lease_expired: bool,
+    pub session_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
+    pub active_attachments: Vec<AttachmentDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_flight_attempt: Option<AttemptSummaryDiagnostic>,
+    pub interrupted_attempts: Vec<AttemptSummaryDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_confirmation: Option<LastConfirmationDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWorkDiagnostic {
+    pub consumer_id: String,
+    pub cursor: u64,
+    pub unread_count: u64,
+    pub pending_wake_count: u64,
+    pub pending_delivery_ids: Vec<u64>,
+    pub claimed_count: u64,
+    pub dispatching_count: u64,
+    pub admitted_count: u64,
+    pub interrupted_count: u64,
+    pub suppressed_unconfirmed_count: u64,
+    pub confirmed_count: u64,
+    pub failed_terminal_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressedAttemptDiagnostic {
+    pub recorded_at: String,
+    pub consumer_id: String,
+    pub session_ref: SessionRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    pub reason: String,
+    pub delivery_ids: Vec<u64>,
+    pub repeat_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeDiagnosticsResponse {
+    pub protocol_version: u64,
+    pub ok: bool,
+    pub store_health: StoreHealth,
+    pub daemon_phase: DaemonPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_incarnation_id: Option<Option<String>>,
+    pub sessions: Vec<SessionDiagnostic>,
+    pub pending_work: Vec<PendingWorkDiagnostic>,
+    pub suppressed_attempts: Vec<SuppressedAttemptDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResponse {
+    pub control: u64,
+    pub ok: bool,
+    pub protocol_version: u64,
+    pub min_supported_version: u64,
+    pub max_supported_version: u64,
+    pub service_instance_id: String,
+    pub service_generation: u64,
+    pub schema_version: i32,
+    pub store_incarnation_id: Option<String>,
+    pub dedupe_retained_since: Option<String>,
+    pub store_health: StoreHealth,
+    pub daemon_phase: DaemonPhase,
+    pub features: Vec<String>,
 }

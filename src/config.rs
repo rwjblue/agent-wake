@@ -8,7 +8,8 @@ use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{Policy, SessionRef};
 use crate::paths::{ProfilePaths, open_private_rw, set_file_private_perms};
 use crate::validate::{
-    sanitize_for_display, validate_consumer_id, validate_producer_namespace, validate_session_ref,
+    sanitize_for_display, validate_confirmation_timeout_seconds, validate_consumer_id,
+    validate_producer_namespace, validate_session_ref, validate_short_token,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,6 +18,39 @@ pub struct ProfileConfig {
     pub producers: BTreeMap<String, RegisteredProducerConfig>,
     #[serde(default)]
     pub bound_callers: BTreeMap<String, BoundCallerConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bound_adapters: BTreeMap<String, BoundAdapterConfig>,
+    /// Operator-configured D2 draft-blind and headless-owned wake exemptions keyed by
+    /// `(harness, host_profile, surface_mode)` (`docs/protocol.md` §5.3, D2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wake_surface_policies: Vec<WakeSurfacePolicyConfig>,
+    /// Optional service-side confirmation/dispatch timeout override (seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_timeout_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BoundAdapterConfig {
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_consumers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<SessionRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WakeSurfacePolicyConfig {
+    pub harness: String,
+    pub host_profile: String,
+    pub surface_mode: String,
+    /// Explicit operator D2 opt-in allowing interactive wakes when `draft_detection == false`.
+    #[serde(default)]
+    pub allow_wake_without_draft_guard: bool,
+    /// Explicit operator opt-in allowing `surface_visibility == "headless_owned"` wakes.
+    #[serde(default)]
+    pub allow_headless_owned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,7 +211,63 @@ impl ProfileConfig {
                 validate_session_ref(sr)?;
             }
         }
+        for (name, a) in &self.bound_adapters {
+            if name.is_empty() || name.len() > 128 {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    "Bound adapter config key must be 1..=128 bytes.",
+                ));
+            }
+            validate_short_token("harness", &a.harness, 64)?;
+            if let Some(consumers) = &a.allowed_consumers {
+                if consumers.is_empty() {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        format!(
+                            "Bound adapter '{}' allowed_consumers cannot be empty when specified.",
+                            sanitize_for_display(name)
+                        ),
+                    ));
+                }
+                for cid in consumers {
+                    validate_consumer_id(cid)?;
+                }
+            }
+            if let Some(sr) = &a.session_ref {
+                validate_session_ref(sr)?;
+                if sr.harness != a.harness {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        format!(
+                            "Bound adapter '{}' harness '{}' does not match session_ref harness '{}'.",
+                            sanitize_for_display(name),
+                            sanitize_for_display(&a.harness),
+                            sanitize_for_display(&sr.harness)
+                        ),
+                    ));
+                }
+            }
+        }
+        for p in &self.wake_surface_policies {
+            validate_short_token("harness", &p.harness, 64)?;
+            validate_short_token("host_profile", &p.host_profile, 64)?;
+            validate_short_token("surface_mode", &p.surface_mode, 64)?;
+        }
+        if self.confirmation_timeout_seconds.is_some() {
+            validate_confirmation_timeout_seconds(self.confirmation_timeout_seconds)?;
+        }
         Ok(())
+    }
+
+    pub fn wake_surface_policy(
+        &self,
+        harness: &str,
+        host_profile: &str,
+        surface_mode: &str,
+    ) -> Option<&WakeSurfacePolicyConfig> {
+        self.wake_surface_policies.iter().find(|p| {
+            p.harness == harness && p.host_profile == host_profile && p.surface_mode == surface_mode
+        })
     }
 }
 
@@ -201,6 +291,12 @@ pub enum CallerContext {
         policy_ceiling: Policy,
         session_ref: Option<SessionRef>,
         allow_resume_grants: bool,
+    },
+    /// Bound harness adapter managing session attachments and wake attempts (`docs/protocol.md` §§5, 7.3).
+    BoundAdapter {
+        harness: String,
+        allowed_consumers: Option<Vec<String>>,
+        session_ref: Option<SessionRef>,
     },
     /// Internal scheduler path reserved for AW-09 (`agent-wake:scheduler`).
     InternalScheduler,
@@ -286,10 +382,65 @@ impl CallerContext {
         })
     }
 
+    pub fn from_bound_adapter_config(config: &ProfileConfig, name: &str) -> Result<Self> {
+        let Some(a) = config.bound_adapters.get(name) else {
+            return Err(ApiError::new(
+                ErrorCode::UnboundCaller,
+                format!(
+                    "Bound adapter '{}' is not configured in local profile config.",
+                    sanitize_for_display(name)
+                ),
+            ));
+        };
+        Self::bound_adapter(
+            &a.harness,
+            a.allowed_consumers.clone(),
+            a.session_ref.clone(),
+        )
+    }
+
+    pub fn bound_adapter(
+        harness: &str,
+        allowed_consumers: Option<Vec<String>>,
+        session_ref: Option<SessionRef>,
+    ) -> Result<Self> {
+        crate::validate::validate_short_token("harness", harness, 64)?;
+        if let Some(consumers) = &allowed_consumers {
+            for cid in consumers {
+                validate_consumer_id(cid)?;
+            }
+        }
+        if let Some(sr) = &session_ref {
+            validate_session_ref(sr)?;
+            if sr.harness != harness {
+                return Err(ApiError::new(
+                    ErrorCode::SessionMismatch,
+                    format!(
+                        "Bound adapter harness '{}' does not match session_ref harness '{}'.",
+                        sanitize_for_display(harness),
+                        sanitize_for_display(&sr.harness)
+                    ),
+                ));
+            }
+        }
+        Ok(Self::BoundAdapter {
+            harness: harness.to_string(),
+            allowed_consumers,
+            session_ref,
+        })
+    }
+
     /// Authorizes `events.publish` and returns the locally grounded `producer_namespace`.
     pub fn authorize_publish(&self, consumer_id: &str, requested_policy: Policy) -> Result<String> {
         match self {
             Self::InternalScheduler => Ok("agent-wake:scheduler".to_string()),
+            Self::BoundAdapter { harness, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Bound adapter '{}' is not authorized to call events.publish directly.",
+                    sanitize_for_display(harness)
+                ),
+            )),
             Self::LocalOperatorCli { producer_namespace } => {
                 validate_producer_namespace(producer_namespace, false)?;
                 if requested_policy == Policy::ResumeIfClosed {
@@ -417,6 +568,28 @@ impl CallerContext {
                     None => Ok(VisibilityScope::ConsumerOnly),
                 }
             }
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                session_ref,
+            } => {
+                if let Some(allowed) = allowed_consumers
+                    && !allowed.iter().any(|c| c == consumer_id)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized to read consumer '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(consumer_id)
+                        ),
+                    ));
+                }
+                match session_ref {
+                    Some(sr) => Ok(VisibilityScope::ConsumerOrSession(sr.clone())),
+                    None => Ok(VisibilityScope::ConsumerOnly),
+                }
+            }
         }
     }
 
@@ -427,6 +600,13 @@ impl CallerContext {
                 format!(
                     "Registered producer '{}' is forbidden from acknowledging deliveries; only consumers or the local operator may ACK.",
                     sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAdapter { harness, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Bound adapter '{}' cannot acknowledge deliveries directly; ACK must come from explicit agent/operator pull.",
+                    sanitize_for_display(harness)
                 ),
             )),
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => {
@@ -485,6 +665,20 @@ impl CallerContext {
                 None => serde_json::to_string(&("bound", producer_namespace, consumer_id))
                     .expect("caller principal tuple serialization cannot fail"),
             },
+            Self::BoundAdapter {
+                harness,
+                session_ref,
+                ..
+            } => match session_ref {
+                Some(sr) => serde_json::to_string(&(
+                    "adapter",
+                    harness,
+                    (&sr.harness, &sr.host_profile, &sr.session_id),
+                ))
+                .expect("caller principal tuple serialization cannot fail"),
+                None => serde_json::to_string(&("adapter", harness))
+                    .expect("caller principal tuple serialization cannot fail"),
+            },
             Self::InternalScheduler => serde_json::to_string(&("internal", "scheduler"))
                 .expect("caller principal tuple serialization cannot fail"),
         }
@@ -518,6 +712,13 @@ impl CallerContext {
                     ))
                 }
             }
+            Self::BoundAdapter { harness, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Bound adapter '{}' is not authorized to schedule reminders directly.",
+                    sanitize_for_display(harness)
+                ),
+            )),
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => {
                 if requested_policy == Policy::ResumeIfClosed {
                     if pinned_session_ref.is_none() {
@@ -611,6 +812,7 @@ impl CallerContext {
         match self {
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(TimerAccessScope {
                 consumer_filter: requested_consumer.map(str::to_string),
+                allowed_consumers: None,
                 visibility: VisibilityScope::OperatorAll,
             }),
             Self::RegisteredProducer { name, .. } => Err(ApiError::new(
@@ -643,6 +845,34 @@ impl CallerContext {
                 };
                 Ok(TimerAccessScope {
                     consumer_filter: Some(bound_consumer.clone()),
+                    allowed_consumers: None,
+                    visibility,
+                })
+            }
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                session_ref,
+            } => {
+                if let (Some(allowed), Some(req)) = (allowed_consumers, requested_consumer)
+                    && !allowed.iter().any(|a| a == req)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized to inspect timers for '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(req)
+                        ),
+                    ));
+                }
+                let visibility = match session_ref {
+                    Some(sr) => VisibilityScope::ConsumerOrSession(sr.clone()),
+                    None => VisibilityScope::ConsumerOnly,
+                };
+                Ok(TimerAccessScope {
+                    consumer_filter: requested_consumer.map(str::to_string),
+                    allowed_consumers: allowed_consumers.clone(),
                     visibility,
                 })
             }
@@ -654,6 +884,7 @@ impl CallerContext {
         match self {
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(TimerAccessScope {
                 consumer_filter: None,
+                allowed_consumers: None,
                 visibility: VisibilityScope::OperatorAll,
             }),
             Self::RegisteredProducer { name, .. } => Err(ApiError::new(
@@ -661,6 +892,13 @@ impl CallerContext {
                 format!(
                     "Registered producer '{}' is forbidden from canceling timers.",
                     sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAdapter { harness, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Bound adapter '{}' is forbidden from canceling timers.",
+                    sanitize_for_display(harness)
                 ),
             )),
             Self::BoundAgent {
@@ -674,8 +912,178 @@ impl CallerContext {
                 };
                 Ok(TimerAccessScope {
                     consumer_filter: Some(bound_consumer.clone()),
+                    allowed_consumers: None,
                     visibility,
                 })
+            }
+        }
+    }
+
+    /// Authorizes session attachment/heartbeat/rebind/detach/stop/wake claim-to-settle lifecycle operations.
+    pub fn authorize_session_op(
+        &self,
+        session_ref: &SessionRef,
+        consumer_ids: Option<&[String]>,
+    ) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Registered producer '{}' is forbidden from managing session ownership or wake attempts.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent {
+                consumer_id: bound_consumer,
+                ..
+            } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Bound agent caller for consumer '{}' is restricted to pull/ACK/timers and cannot manage session ownership, stop state, or wake attempts.",
+                    sanitize_for_display(bound_consumer),
+                ),
+            )),
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                session_ref: bound_sr,
+            } => {
+                if session_ref.harness != *harness {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        format!(
+                            "Bound adapter for harness '{}' cannot act on harness '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(&session_ref.harness),
+                        ),
+                    ));
+                }
+                if let Some(sr) = bound_sr
+                    && sr != session_ref
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::SessionMismatch,
+                        format!(
+                            "Bound adapter is pinned to session '{}/{}/{}' and cannot act on '{}/{}/{}'.",
+                            sanitize_for_display(&sr.harness),
+                            sanitize_for_display(&sr.host_profile),
+                            sanitize_for_display(&sr.session_id),
+                            sanitize_for_display(&session_ref.harness),
+                            sanitize_for_display(&session_ref.host_profile),
+                            sanitize_for_display(&session_ref.session_id),
+                        ),
+                    ));
+                }
+                if let (Some(allowed), Some(cids)) = (allowed_consumers, consumer_ids) {
+                    for cid in cids {
+                        if !allowed.iter().any(|a| a == cid) {
+                            return Err(ApiError::new(
+                                ErrorCode::ConsumerUnauthorized,
+                                format!(
+                                    "Bound adapter '{}' is not authorized for consumer '{}'.",
+                                    sanitize_for_display(harness),
+                                    sanitize_for_display(cid),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Authorizes explicit operator recovery of `interrupted` attempts (`docs/protocol.md` §5.4, D4).
+    pub fn authorize_wake_recover(&self) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } => Ok(()),
+            _ => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                "Only the local operator CLI may run wake.recover on interrupted attempts.",
+            )),
+        }
+    }
+
+    /// Authorizes read-only wake diagnostics without leaking cross-consumer data.
+    pub fn authorize_diagnostics(
+        &self,
+        consumer_filter: Option<&str>,
+        session_filter: Option<&SessionRef>,
+    ) -> Result<()> {
+        match self {
+            Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
+            Self::RegisteredProducer { name, .. } => Err(ApiError::new(
+                ErrorCode::ConsumerUnauthorized,
+                format!(
+                    "Registered producer '{}' is not authorized to read wake diagnostics.",
+                    sanitize_for_display(name)
+                ),
+            )),
+            Self::BoundAgent {
+                consumer_id,
+                session_ref,
+                ..
+            } => {
+                if let Some(cid) = consumer_filter
+                    && cid != consumer_id
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound caller is scoped to consumer '{}' and cannot inspect diagnostics for '{}'.",
+                            sanitize_for_display(consumer_id),
+                            sanitize_for_display(cid),
+                        ),
+                    ));
+                }
+                if let Some(req_sr) = session_filter {
+                    match session_ref {
+                        Some(bound_sr) if bound_sr == req_sr => {}
+                        _ => {
+                            return Err(ApiError::new(
+                                ErrorCode::SessionMismatch,
+                                "Bound caller cannot inspect diagnostics for an unbound or different session_ref.",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Self::BoundAdapter {
+                harness,
+                allowed_consumers,
+                session_ref,
+            } => {
+                if let (Some(allowed), Some(cid)) = (allowed_consumers, consumer_filter)
+                    && !allowed.iter().any(|a| a == cid)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized to inspect consumer '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(cid),
+                        ),
+                    ));
+                }
+                if let Some(req_sr) = session_filter {
+                    if req_sr.harness != *harness {
+                        return Err(ApiError::new(
+                            ErrorCode::SessionMismatch,
+                            "Bound adapter cannot inspect diagnostics for a different harness.",
+                        ));
+                    }
+                    if let Some(bound_sr) = session_ref
+                        && bound_sr != req_sr
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::SessionMismatch,
+                            "Bound adapter cannot inspect diagnostics for a different session_ref.",
+                        ));
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -685,6 +1093,7 @@ impl CallerContext {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimerAccessScope {
     pub consumer_filter: Option<String>,
+    pub allowed_consumers: Option<Vec<String>>,
     pub visibility: VisibilityScope,
 }
 

@@ -104,7 +104,7 @@ EOF
 rm -rf "$AGENT_WAKE_STATE_DIR"
 ```
 
-See [`docs/mcp.md`](docs/mcp.md) for the shortest working end-to-end MCP ↔ CLI example, launch-time identity binding, and which capabilities (passive notifications, next-turn injection, idle-model wake, closed-session resume) require a native harness adapter.
+See [`docs/mcp.md`](docs/mcp.md) for the shortest working end-to-end MCP ↔ CLI example, launch-time identity binding, and which capabilities (passive notifications, next-turn injection, idle-model wake, closed-session resume) require a native harness adapter. For native session adapters and D2 surface policies, operators can configure scoped adapters and draft-blind/headless opt-ins locally with `agent-wake config set-bound-adapter` (invoked via `--as-bound-adapter` / `AGENT_WAKE_AS_BOUND_ADAPTER`) and `agent-wake config set-wake-surface-policy`.
 
 Exit codes: `0` on success (`--help`/`--version` included), `1` on any argument or typed protocol error (with a single `protocol_version: 1` JSON object on stdout when `--json` or `wire` is used; `mcp` keeps stdout strictly JSON-RPC 2.0 and writes startup diagnostics to stderr). Run `agent-wake status --check` to execute an explicit `PRAGMA quick_check` integrity scan on an existing store.
 

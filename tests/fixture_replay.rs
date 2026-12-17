@@ -1032,3 +1032,319 @@ fn replay_aw09_timer_schedule_fire_downgrade_and_expiry_fixtures() {
     assert_eq!(r6["error"]["code"], "resume_unsupported");
     assert_eq!(r6["error"]["retryable"], false);
 }
+
+#[test]
+fn replay_aw10_handshake_competing_clients_crash_and_capability_gaps() {
+    // 1. handshake-and-errors.json: hello ok, unsupported protocol version, service_instance_mismatch
+    let handshake_doc = load_fixture("handshake-and-errors.json");
+    let examples = handshake_doc["examples"].as_array().unwrap();
+    let find_ex = |name: &str| {
+        examples
+            .iter()
+            .find(|e| e["name"].as_str() == Some(name))
+            .unwrap()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    store::init_store(&paths, ts("2026-12-16T12:00:00Z")).unwrap();
+
+    let svc = wire::RpcServiceIdentity {
+        service_instance_id: "inst_01j9k8m2n3p4q5r6s7t8u9v0w1".to_string(),
+        service_generation: 1,
+    };
+
+    let hello_ok_ex = find_ex("bootstrap_hello_ok");
+    let (h_resp, h_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&hello_ok_ex["request"]).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-16T12:00:01Z"),
+        &svc,
+    );
+    assert!(h_ok, "hello failed: {h_resp}");
+    assert_eq!(h_resp["control"], 1);
+    assert_eq!(h_resp["protocol_version"], 1);
+    assert_eq!(h_resp["service_instance_id"], svc.service_instance_id);
+    assert_eq!(h_resp["store_health"], "ready");
+    let feats = h_resp["features"].as_array().unwrap();
+    assert!(!feats.iter().any(|f| f.as_str() == Some("resume_grants")));
+
+    let bad_ver_ex = find_ex("unsupported_protocol_version_fail_closed");
+    let (bv_resp, bv_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&bad_ver_ex["request"]).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-16T12:00:02Z"),
+        &svc,
+    );
+    assert!(!bv_ok);
+    assert_eq!(bv_resp["control"], 1);
+    assert_eq!(bv_resp["error"]["code"], "unsupported_protocol_version");
+
+    let svc_restarted = wire::RpcServiceIdentity {
+        service_instance_id: "inst_01j9restarted000000000000".to_string(),
+        service_generation: 2,
+    };
+    let mismatch_ex = find_ex("service_instance_mismatch_after_daemon_restart");
+    let (mm_resp, mm_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&mismatch_ex["request"]).unwrap(),
+        &paths,
+        &op,
+        ts("2026-12-16T12:00:03Z"),
+        &svc_restarted,
+    );
+    assert!(!mm_ok);
+    assert_eq!(mm_resp["error"]["code"], "service_instance_mismatch");
+    assert_eq!(mm_resp["error"]["retryable"], true);
+    assert_eq!(
+        mm_resp["error"]["details"]["actual_service_instance_id"],
+        "inst_01j9restarted000000000000"
+    );
+
+    // 2. trace-competing-clients.json: two views, standby denied, owner expires, standby promoted, stale epoch fenced
+    let comp_doc = load_fixture("trace-competing-clients.json");
+    assert_eq!(comp_doc["fixture_id"], "trace-competing-clients");
+    let tmp_c = TempDir::new().unwrap();
+    let paths_c = ProfilePaths::resolve(Some(tmp_c.path()), "default").unwrap();
+    let init_c = store::init_store(&paths_c, ts("2026-12-15T18:00:00Z")).unwrap();
+    let inc = init_c.store_incarnation_id;
+
+    let attach_req = |t: &str| {
+        let req = serde_json::json!({
+            "protocol_version": 1,
+            "service_instance_id": svc.service_instance_id,
+            "op": "session.attach",
+            "wake_profile": "default",
+            "expected_store_incarnation_id": inc,
+            "session_ref": { "harness": "pi", "host_profile": "default", "session_id": "sess_comp_1" },
+            "consumer_ids": ["pi:sess_comp_1"],
+            "attach_mode": "ordinary_reopen",
+            "surface_mode": "interactive_tui",
+            "surface_visibility": "active_view",
+            "capabilities": { "same_chat_wake": true, "draft_detection": true, "confirmation_threshold": "host_turn_started" },
+            "local_readiness": "ready",
+            "lease_ttl_seconds": 30
+        });
+        wire::dispatch_rpc_bytes(
+            &serde_json::to_vec(&req).unwrap(),
+            &paths_c,
+            &op,
+            ts(t),
+            &svc,
+        )
+    };
+
+    let (att_a, ok_a) = attach_req("2026-12-15T18:00:01Z");
+    assert!(ok_a, "attach A failed: {att_a}");
+    assert_eq!(att_a["session_lease"], "owner");
+    assert_eq!(att_a["owner_epoch"], 1);
+
+    let (att_b, ok_b) = attach_req("2026-12-15T18:00:02Z");
+    assert!(ok_b, "attach B failed: {att_b}");
+    assert_eq!(att_b["session_lease"], "standby");
+    assert_eq!(att_b["owner_epoch"], 1);
+
+    let pub_req = serde_json::json!({
+        "protocol_version": 1,
+        "op": "events.publish",
+        "wake_profile": "default",
+        "idempotency_key": "comp-evt-1",
+        "consumer_id": "pi:sess_comp_1",
+        "policy": "wake_if_open",
+        "event": {
+            "kind": "ci.completed",
+            "occurred_at": "2026-12-15T18:00:03Z",
+            "subject_ref": "opaque:pr-1",
+            "summary": "Build finished",
+            "details": {}
+        }
+    });
+    let (_, ok_pub) = wire::dispatch_cli_direct_bytes(
+        &serde_json::to_vec(&pub_req).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:03Z"),
+    );
+    assert!(ok_pub);
+
+    // View B (standby) tries wake.claim -> lease_held_by_other
+    let claim_b = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_b["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 1,
+        "consumer_id": "pi:sess_comp_1"
+    });
+    let (cb_resp, cb_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&claim_b).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:04Z"),
+        &svc,
+    );
+    assert!(!cb_ok);
+    assert_eq!(cb_resp["error"]["code"], "lease_held_by_other");
+
+    // Advance past View A's 30s lease (keeping View B alive at +20s) -> View B claims ownership at epoch 2.
+    let hb_b_keepalive = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "session.heartbeat",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_b["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 1,
+        "request_ownership": false,
+        "lease_ttl_seconds": 30
+    });
+    let (_, ok_ka) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&hb_b_keepalive).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:20Z"),
+        &svc,
+    );
+    assert!(ok_ka);
+
+    let hb_b_takeover = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "session.heartbeat",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_b["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 1,
+        "request_ownership": true,
+        "lease_ttl_seconds": 30
+    });
+    let (to_resp, to_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&hb_b_takeover).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:35Z"),
+        &svc,
+    );
+    assert!(to_ok, "takeover failed: {to_resp}");
+    assert_eq!(to_resp["session_lease"], "owner");
+    assert_eq!(to_resp["owner_epoch"], 2);
+
+    // View A with stale owner_epoch 1 -> stale_owner_epoch
+    let claim_a_stale = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_a["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 1,
+        "consumer_id": "pi:sess_comp_1"
+    });
+    let (ca_resp, ca_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&claim_a_stale).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:36Z"),
+        &svc,
+    );
+    assert!(!ca_ok);
+    assert_eq!(ca_resp["error"]["code"], "stale_owner_epoch");
+
+    // 3. trace-crash-after-submission.json: mark_dispatching -> lease expiry -> interrupted -> wake.recover(dismiss)
+    let claim_b_ok = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_b["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 2,
+        "consumer_id": "pi:sess_comp_1"
+    });
+    let (cl_resp, cl_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&claim_b_ok).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:37Z"),
+        &svc,
+    );
+    assert!(cl_ok && cl_resp["claimed"] == true);
+    let attm_id = cl_resp["attempt_id"].as_str().unwrap();
+
+    let md_req = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.mark_dispatching",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attempt_id": attm_id,
+        "attachment_id": att_b["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": 2
+    });
+    let (md_resp, md_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&md_req).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:00:38Z"),
+        &svc,
+    );
+    assert!(md_ok && md_resp["state"] == "dispatching");
+
+    // Crash View B (lease expires at 18:01:05) -> attach View C -> wake.claim blocked by wake_interrupted_recovery_required.
+    let (att_c, ok_c) = attach_req("2026-12-15T18:01:10Z");
+    assert!(ok_c && att_c["session_lease"] == "owner");
+    let claim_c = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.claim",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "attachment_id": att_c["attachment_id"],
+        "binding_revision": 1,
+        "owner_epoch": att_c["owner_epoch"],
+        "consumer_id": "pi:sess_comp_1"
+    });
+    let (cc_resp, cc_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&claim_c).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:01:11Z"),
+        &svc,
+    );
+    assert!(!cc_ok);
+    assert_eq!(
+        cc_resp["error"]["code"],
+        "wake_interrupted_recovery_required"
+    );
+
+    // Operator dismisses interrupted attempt via wake.recover.
+    let rec_req = serde_json::json!({
+        "protocol_version": 1,
+        "service_instance_id": svc.service_instance_id,
+        "op": "wake.recover",
+        "wake_profile": "default",
+        "expected_store_incarnation_id": inc,
+        "consumer_id": "pi:sess_comp_1",
+        "attempt_id": attm_id,
+        "disposition": "dismiss",
+        "verified_old_sender_stopped": false
+    });
+    let (rec_resp, rec_ok) = wire::dispatch_rpc_bytes(
+        &serde_json::to_vec(&rec_req).unwrap(),
+        &paths_c,
+        &op,
+        ts("2026-12-15T18:01:12Z"),
+        &svc,
+    );
+    assert!(rec_ok && rec_resp["state"] == "recovered_dismissed");
+}
