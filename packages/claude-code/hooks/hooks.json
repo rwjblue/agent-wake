@@ -1,0 +1,4 @@
+{
+  "description": "Attach interactive Claude Code terminal chats to the local Agent Wake service with single-owner leasing, draft/approval/Stop guards, and host-confirmed wakes.",
+  "modules": ["./register.js"]
+}

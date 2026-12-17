@@ -1,0 +1,12 @@
+{
+  "name": "agent-wake",
+  "owner": { "name": "Robert Jackson" },
+  "metadata": { "description": "Native Claude Code plugin for the local Agent Wake inbox and one-shot timer service." },
+  "plugins": [
+    {
+      "name": "agent-wake",
+      "source": "./packages/claude-code",
+      "description": "Attach an interactive Claude Code terminal chat to Agent Wake for guarded same-chat wakes, reminders, and durable inbox pull/ACK."
+    }
+  ]
+}

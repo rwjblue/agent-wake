@@ -1,0 +1,10 @@
+{
+  "name": "agent-wake",
+  "version": "0.1.0",
+  "description": "Attach an interactive Claude Code terminal chat to Agent Wake for guarded same-chat wakes, one-shot reminders, and durable inbox pull/ACK.",
+  "author": { "name": "Robert Jackson" },
+  "homepage": "https://github.com/rwjblue/agent-wake",
+  "repository": "https://github.com/rwjblue/agent-wake",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.348" }
+}

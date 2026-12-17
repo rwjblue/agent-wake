@@ -13,3 +13,4 @@ npm run typecheck
 npm run build:pi
 npm run verify:pi
 npm run test:pi
+npm run test:conformance
