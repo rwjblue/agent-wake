@@ -18,7 +18,7 @@ To avoid blocking [AW-08](https://github.com/rwjblue/agent-wake/issues/18) on sp
 | --- | --- | --- | --- |
 | **Frozen — Core Local Inbox Contract** | §§1–2, §4 (direct CLI ownership, canonical publish & idempotency, store incarnation, paging, show, manual ACK, eligibility columns, canonical wire envelope & errors), §7 (local-config authority & untrusted data invariants) | **Frozen for AW-08** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
 | **Frozen — One-Shot Timers & Scheduler** | §6.3 (timer scheduling, idempotent request keys, atomic cancel/fire, downtime/grace, scheduler election) | **Frozen for AW-09** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
-| **Provisional — Live Wake Leases, Confirmation & Recovery** | §§3, 5, 6.1–6.2 (attachments, binding revisions, owner epochs, dispatch fencing, Stop/visibility/reconnect, evidence thresholds, recovery transitions) | Freezes in **AW-10** | May refine adapter RPC framing and optional hint streams while preserving four-plane state separation and per-delivery eligibility. |
+| **Frozen — Live Wake Leases, Confirmation & Recovery** | §§3, 5, 6.1–6.2 (attachments, binding revisions, owner epochs, dispatch fencing, Stop/visibility/reconnect, evidence thresholds, recovery transitions) | **Frozen for AW-10** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
 | **Provisional — Closed-Session Resume & Launchers** | §6.4 (continuous single-writer exclusion, bounded launch grants, exact-target pre-spawn checks) | Freezes in **AW-12** | May narrow supported harnesses/modes; never weakens single-writer exclusion or operator-grant requirements. |
 
 ---
@@ -223,7 +223,7 @@ Over a local Unix socket / named pipe (`transport: "rpc_socket"`), clients run a
   "dedupe_retained_since": "2026-11-15T18:00:00Z",
   "store_health": "ready",
   "daemon_phase": "ready",
-  "features": ["inbox_paging", "one_shot_timers", "wake_leases", "resume_grants"]
+  "features": ["inbox_paging", "one_shot_timers", "wake_leases"]
 }
 ```
 
@@ -373,7 +373,7 @@ Every committed delivery row stores:
 
 ---
 
-## 5. Delivery State Planes, Ownership Fencing, and Recovery *(Provisional — freezes in AW-10)*
+## 5. Delivery State Planes, Ownership Fencing, and Recovery *(Frozen for AW-10)*
 
 ### 5.1 Four Strictly Separate State Planes
 
@@ -466,12 +466,12 @@ Agent Wake does **not** promise impossible exactly-once LLM turns across arbitra
 | **Typed pre-run host drop** | `dispatching` | Host returns explicit pre-run drop (e.g., Claude `{ drop }`) | `attempt -> dropped`; `delivery_ids -> pending` | If drop reason is user Stop, sets `session_stopped = true`; otherwise safe retry. |
 | **Known pre-dispatch target failure** | `claimed` / `dispatching` (pre-call) | Antigravity `GetConversation` 404 or `archived == true` | `attempt -> failed`; `delivery_ids -> failed_terminal` (unread intact) | Refuses host call; surfaces `not_found` / `session_archived`; no busy loop. |
 | **Crash / lease drop after `dispatching` OR `admitted` before confirmation** | `dispatching` or `admitted` | `SIGKILL` / process exit / owner lease expiry before terminal report | `attempt -> interrupted` (`uncertain`); `delivery_ids -> interrupted` | **Fails closed** (`wake_interrupted_recovery_required`) for automatic wakes on that session/delivery only; unrelated sessions unaffected; unread intact. |
-| **Admitted with no confirmation / timeout** | `admitted` | Context hook dropped `wake_nonce` (`hasRef: false`), OpenCode staged revert (`0` provider calls), or confirmation timeout elapses | `attempt -> unconfirmed`; `delivery_ids -> suppressed_unconfirmed` | Warns user once; does **not** replay `attempt.delivery_ids`; unread intact; genuinely newer deliveries remain eligible to wake. |
+| **Admitted with no confirmation / timeout** | `admitted` | Context hook dropped `wake_nonce` (`hasRef: false`), OpenCode staged revert (`0` provider calls), or `confirmation_timeout_seconds` elapses (default `120` s, max `3600` s in local profile config; `dispatching` timeouts fail closed into `interrupted`) | `attempt -> unconfirmed`; `delivery_ids -> suppressed_unconfirmed` | Warns user once; does **not** replay `attempt.delivery_ids`; unread intact; genuinely newer deliveries remain eligible to wake. |
 | **Failed/aborted turn settlement before confirmation** | `admitted` | Host reports `turn_outcome: "failed"` (e.g., Codex HTTP 400 after queue deletion) or `"aborted"` before confirmation threshold met | `attempt -> unconfirmed`, `turn_outcome` recorded; `delivery_ids -> suppressed_unconfirmed` | If `aborted`, sets `session_stopped = true`. Deliveries remain durably unread in Agent Wake (never lost with host queue). |
 | **Confirmed, then host crashes before settlement** | `confirmed` | Owner disconnects before `wake.turn_settled` | `attempt` stays `confirmed`, `turn_outcome -> unknown`; `delivery_ids` stay `confirmed` | Duplicate suppression preserved (no replay); deliveries remain unread until explicit `events.ack`. |
 | **Late or duplicate report/confirm/settlement** | Any terminal or superseded attempt | Delayed callback from old attempt after newer attempt started or recovery completed | No state change; returns `stale_attempt` or `stale_owner_epoch` | Old evidence can never overwrite or confirm a newer attempt. |
 | **Operator `wake.recover(disposition="dismiss")`** | `interrupted` | Local operator inspects inbox/transcript and dismisses | `attempt -> recovered_dismissed`; `delivery_ids -> suppressed_unconfirmed` | Clears interrupted gate; does not replay; deliveries stay unread until `events.ack`. |
-| **Operator `wake.recover(disposition="retry")`** | `interrupted` | Local operator explicitly authorizes retry after proving old sender cannot act (lease released + host lock verified + fresh `resume_grant_id` if closed) | `attempt -> recovered_retried`; `delivery_ids -> pending` | Permits exactly one new wake claim; never automatic. |
+| **Operator `wake.recover(disposition="retry")`** | `interrupted` | Local operator explicitly authorizes retry after proving old sender cannot act (lease released + host lock verified + fresh `resume_grant_id` if closed) | `attempt -> recovered_retried`; `delivery_ids -> pending` (+ single-use `wake_retry_exemptions` row preserved across proven-unsent releases and consumed on host admission, confirmation, failure, or interruption so reopened attachments can safely retry pre-baseline IDs) | Permits one new wake submission; never automatic. |
 
 ### 5.5 Core Contract Rules Derived from Wave 1 Hazards
 
@@ -482,11 +482,23 @@ The complete per-client hazard inventory lives in [`docs/capabilities.md` §3](c
 - **Default draft-blind hosts to passive** unless explicitly opted in per `(harness, host_profile, surface_mode)` after verifying draft/approval/Stop behavior (D2).
 - **Invalidate and resync stale client permission caches on interrupt** without clearing `session_stopped` (OpenCode v2.5.1).
 
+### 5.6 What the Protocol Cannot Prove Without Harness Cooperation
+
+The host-neutral wake engine enforces single-owner session leasing, fencing (`store_incarnation_id`, `binding_revision`, `owner_epoch`), durable dispatch intent (`claimed -> dispatching`), fail-closed `interrupted` recovery, and per-delivery confirmation tracking purely inside SQLite. However, **no protocol service outside the host process can independently verify facts that live only inside a coding harness**. Adapters and operators MUST respect these hard boundaries:
+
+1. **Whether a model turn actually executed after a crash past `wake.mark_dispatching`:** Once an adapter writes `dispatching` (or `admitted`) and dies before `wake.confirm`, Agent Wake cannot prove whether the host accepted, dropped, or ran the wake prompt. It therefore fails closed into `interrupted` and requires explicit operator `wake.recover` (`dismiss` or verified `retry`), never automatic replay or transcript heuristics (D4).
+2. **Unsent composer drafts, open dialogs/selectors, and local readiness truth:** Agent Wake cannot inspect a terminal buffer, editor box, approval modal, or sibling extension reservation. If a harness cannot report `draft_detection` (or reports stale `local_readiness`), the service can only honor the declared capability (defaulting draft-blind interactive views to passive per D2) and any `local_readiness` snapshot the adapter supplies.
+3. **Host-side TOCTOU inside a non-atomic submit API:** Synchronous post-await revalidation narrows the window between `wake.mark_dispatching` and `host.submit_wake` to zero awaits on the adapter side, but if the host's own submit call enqueues asynchronously without an atomic busy/draft/session check, the protocol cannot eliminate a race inside the host runtime itself.
+4. **Human-authored vs. synthetic turn attribution for `session.clear_stop`:** Agent Wake persists `session_stopped` across reloads, reconnects, and standby failover, and rejects automatic wake claims while stopped. However, distinguishing a genuine human-typed turn (`source: "human_turn"`) from a synthetic prompt or plugin turn depends entirely on the harness adapter reporting truthful attribution.
+5. **Live session identity, fork/tree switch, and multi-view visibility truth:** Whether a window was forked, switched to another conversation, backgrounded, or detached is known only by the host. If an adapter fails to call `session.rebind` or `session.detach` or fails to check `host.snapshot().session_id` before submitting, the protocol's `binding_revision` and `correlation.session_id` fences only catch mismatches the adapter reports.
+6. **Unmanaged external writers to the same conversation:** Session leases serialize *registered Agent Wake attachments* for a `(harness, host_profile, session_id)` tuple. They cannot exclude an unmanaged CLI process, browser tab, or second host profile writing to the same underlying session storage unless the harness/launcher enforces host-level writer exclusion (addressed in AW-12).
+7. **Agent comprehension vs. wake confirmation:** Even `payload_marker_observed` or `provider_response_observed` only proves the host started a turn correlated with the wake attempt. Only an explicit `events.ack` (never issued automatically on wake or turn settlement) records that the operator or agent actually handled a delivery.
+
 ---
 
 ## 6. Delivery Policies, Timers, Deferral, and Closed-Session Resume
 
-### 6.1 Delivery Policy Ladder (Strictly Downward Fallback) *(Provisional — freezes in AW-10)*
+### 6.1 Delivery Policy Ladder (Strictly Downward Fallback) *(Frozen for AW-10)*
 
 | Policy | Intended Behavior | Allowed Fallbacks (Downward Only) | Prohibited Escalations |
 | --- | --- | --- | --- |
@@ -495,9 +507,9 @@ The complete per-client hazard inventory lives in [`docs/capabilities.md` §3](c
 | `wake_if_open` | Store durably + wake one eligible idle active open attachment. | Defer while busy/draft/waiting/stopped → `notify` → `inbox_only`. | **Never** launches/reopens a closed session; never parks into a closed host queue. |
 | `resume_if_closed` | Operator-authorized one-shot policy: prefer eligible open attachment; if closed, pre-spawn time/grace valid, unconsumed `resume_grant_id`, and continuous single-writer lock held, reopen exact `session_ref`. | If open & busy → defer (and re-evaluate grace before any later launch); if closed & unsupported / live-locked / grant expired / stopped / workspace missing / past `grace_until` → `notify` + `inbox_only` + typed diagnostic (`resume_unavailable` reason). | **Never** starts a new conversation, never picks "latest chat," never bypasses permissions, never launches over an unmanaged or live writer. |
 
-### 6.2 Deferral While Busy and Burst Coalescing *(Provisional — freezes in AW-10)*
+### 6.2 Deferral While Busy and Burst Coalescing *(Frozen for AW-10)*
 
-- **Deferral conditions:** Attachments MUST defer wake claims while the host reports: active model turn (`busy`), pending tool approval or interactive dialog (`waiting_approval` / `waiting_form` / `ui_prompt`, including Pi `/model` and `/tree` selector transitions), queued user messages, active prompt preflight, unsent composer draft (or unknown draft state when `allow_wake_without_draft_guard` is `false`), staged revert (`OpenCode`), sibling extension wake reservation (`Pi Symbol.for("pi.idle-wake.v1")`), `session_stopped`, or active rate-limit cooldown.
+- **Deferral conditions:** Attachments default to fail-closed passive capabilities (`same_chat_wake: false`, `draft_detection: false`, `local_readiness: "unknown"`). Attachments MUST defer wake claims while the host reports: active model turn (`busy`), pending tool approval or interactive dialog (`waiting_approval` / `waiting_form` / `ui_prompt`, including Pi `/model` and `/tree` selector transitions), queued user messages, active prompt preflight, unsent composer draft (or unknown draft state unless the local operator configured `wake_surface_policies[].allow_wake_without_draft_guard: true` for `(harness, host_profile, surface_mode)`), headless visibility unless `wake_surface_policies[].allow_headless_owned: true`, staged revert (`OpenCode`), sibling extension wake reservation (`Pi Symbol.for("pi.idle-wake.v1")`), `session_stopped`, or active rate-limit cooldown.
 - **Burst coalescing:** If multiple eligible deliveries (`101`, `102`, `103`) are `pending` when an idle attachment claims, one wake attempt covers `delivery_ids: [101, 102, 103]` with **one** attributed wake notice. Coalescing never drops or ACKs individual deliveries and never sweeps another session's pinned deliveries.
 
 ### 6.3 One-Shot Timers: Idempotency, Atomic Cancel/Fire, Expiry, and Downtime *(Frozen for AW-09)*
@@ -577,11 +589,12 @@ permissions, and acknowledge handled deliveries explicitly.
 
 Authority is determined strictly by **local configuration and invocation boundary**, never by caller-supplied JSON fields such as `actor_role` or an unverified `producer_id`:
 
-| Caller Boundary (Locally Resolved) | `events.publish` | `timers.schedule` (`inbox_only` / `notify` / `wake_if_open`) | `timers.schedule` (`resume_if_closed` + `resume_grant`) | Choose launcher binary / cwd / permission flags | `events.ack` |
-| --- | --- | --- | --- | --- | --- |
-| **Registered producer** (local config maps wrapper/profile → fixed `producer_namespace`, `allowed_consumers[]`, `policy_ceiling <= wake_if_open`) | Allowed strictly within `allowed_consumers` and `policy_ceiling`; `agent-wake:*` forbidden (`reserved_namespace`) | Disallowed by default | **Forbidden** (`resume_unauthorized`) | **Forbidden** | **Forbidden** (producers publish; consumers ACK) |
-| **Bound agent / MCP tool** (launched with fixed local `consumer_id` / `session_ref` binding; unbound callers fail closed with `unbound_caller`) | Scoped to bound `consumer_id` only, capped at `wake_if_open` | Allowed for bound `session_ref` / `consumer_id` only | **Forbidden** unless operator explicitly enabled bounded session grants in local config (never redirects to another `session_ref`) | **Forbidden** | Allowed for bound `consumer_id` (+ matching `session_ref` for pinned items) only |
-| **Local operator CLI / slash command** (explicit user invocation on local profile) | Allowed | Allowed | **Allowed** (mints single-use bounded `resume_grant_id`) | **Allowed** (via local host config only, never via event payload) | Allowed |
+| Caller Boundary (Locally Resolved) | `events.publish` | `timers.schedule` (`inbox_only` / `notify` / `wake_if_open`) | `timers.schedule` (`resume_if_closed` + `resume_grant`) | Choose launcher binary / cwd / permission flags | `events.ack` | `session.*` & `wake.*` lifecycle |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Registered producer** (local config maps wrapper/profile → fixed `producer_namespace`, `allowed_consumers[]`, `policy_ceiling <= wake_if_open`) | Allowed strictly within `allowed_consumers` and `policy_ceiling`; `agent-wake:*` forbidden (`reserved_namespace`) | Disallowed by default | **Forbidden** (`resume_unauthorized`) | **Forbidden** | **Forbidden** (producers publish; consumers ACK) | **Forbidden** (`consumer_unauthorized`) |
+| **Bound agent / MCP tool** (launched with fixed local `consumer_id` / `session_ref` binding; unbound callers fail closed with `unbound_caller`) | Scoped to bound `consumer_id` only, capped at `wake_if_open` | Allowed for bound `session_ref` / `consumer_id` only | **Forbidden** unless operator explicitly enabled bounded session grants in local config (never redirects to another `session_ref`) | **Forbidden** | Allowed for bound `consumer_id` (+ matching `session_ref` for pinned items) only | **Forbidden** (`consumer_unauthorized`; pull, ACK, and timers only) |
+| **Bound adapter** (local config `bound_adapters` via `--as-bound-adapter` / `AGENT_WAKE_AS_BOUND_ADAPTER`, scoped to `harness`, optional `allowed_consumers[]`, optional `session_ref`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** | **Forbidden** (adapters never ACK; ACK comes from agent/operator pull) | Allowed strictly within bound `harness`, `session_ref`, and `allowed_consumers[]`; `wake.recover` and `operator_clear` **forbidden** |
+| **Local operator CLI / slash command** (explicit user invocation on local profile) | Allowed | Allowed | **Allowed** (mints single-use bounded `resume_grant_id`) | **Allowed** (via local host config only, never via event payload) | Allowed | Allowed (sole authority for `wake.recover`, `operator_clear`, and `config set-*`) |
 
 ---
 

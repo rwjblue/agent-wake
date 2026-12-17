@@ -19,8 +19,9 @@ use crate::paths::{
     ProfilePaths, ReadLockState, open_private_rw, path_exists_checked, set_file_private_perms,
 };
 use crate::store::{
-    format_utc_rfc3339, generate_prefixed_id, map_sqlite_err, migrate_existing_v1_to_v2_if_needed,
-    open_existing_rw_checked, open_readonly_checked, tighten_db_sidecar_perms,
+    format_utc_rfc3339, generate_prefixed_id, map_sqlite_err,
+    migrate_existing_store_to_latest_if_needed, open_existing_rw_checked, open_readonly_checked,
+    tighten_db_sidecar_perms,
 };
 use crate::timers::reconstruct_session_ref;
 
@@ -162,7 +163,7 @@ where
         });
     }
 
-    migrate_existing_v1_to_v2_if_needed(paths)?;
+    migrate_existing_store_to_latest_if_needed(paths)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
     let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;

@@ -1,4 +1,6 @@
+pub mod adapter;
 pub mod cli;
+pub mod cli_wake;
 pub mod config;
 pub mod error;
 pub mod jcs;
@@ -10,4 +12,5 @@ pub mod scheduler;
 pub mod store;
 pub mod timers;
 pub mod validate;
+pub mod wake;
 pub mod wire;

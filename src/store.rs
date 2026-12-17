@@ -186,6 +186,161 @@ CREATE TABLE resume_grants (
 CREATE INDEX idx_resume_grants_active_expiry ON resume_grants (state, grant_expires_at_unix_ms);
 "#;
 
+const SCHEMA_V3_TABLES_SQL: &str = r#"
+CREATE TABLE session_leases (
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL CHECK (owner_epoch >= 0 AND owner_epoch <= 9007199254740991),
+    owner_attachment_id TEXT NULL,
+    owner_lease_expires_at TEXT NULL,
+    owner_lease_expires_at_ms INTEGER NULL,
+    session_stopped INTEGER NOT NULL DEFAULT 0 CHECK (session_stopped IN (0, 1)),
+    stopped_reason TEXT NULL,
+    stopped_at TEXT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (harness, host_profile, session_id)
+);
+
+CREATE TABLE attachments (
+    attachment_id TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    binding_revision INTEGER NOT NULL CHECK (binding_revision >= 1 AND binding_revision <= 9007199254740991),
+    continuity_token TEXT NOT NULL UNIQUE,
+    surface_mode TEXT NOT NULL,
+    surface_visibility TEXT NOT NULL CHECK (surface_visibility IN ('active_view', 'background_tab', 'headless_owned', 'server_only')),
+    capabilities_json TEXT NOT NULL,
+    local_readiness TEXT NOT NULL CHECK (local_readiness IN (
+        'unknown', 'ready', 'busy', 'draft', 'waiting_approval', 'ui_prompt',
+        'queued_input', 'preflight', 'staged_revert', 'host_reserved',
+        'cooldown', 'draft_unknown'
+    )),
+    guard_reason TEXT NULL,
+    requires_reopen INTEGER NOT NULL DEFAULT 0 CHECK (requires_reopen IN (0, 1)),
+    state TEXT NOT NULL CHECK (state IN ('active', 'detached', 'expired')),
+    lease_expires_at TEXT NOT NULL,
+    lease_expires_at_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    detached_at TEXT NULL
+);
+
+CREATE INDEX idx_attachments_session
+    ON attachments (harness, host_profile, session_id, state);
+
+CREATE TABLE attachment_baselines (
+    attachment_id TEXT NOT NULL REFERENCES attachments(attachment_id) ON DELETE CASCADE,
+    consumer_id TEXT NOT NULL,
+    wake_baseline_id INTEGER NOT NULL CHECK (wake_baseline_id >= 0 AND wake_baseline_id <= 9007199254740991),
+    PRIMARY KEY (attachment_id, consumer_id)
+);
+
+CREATE TABLE wake_attempts (
+    attempt_id TEXT PRIMARY KEY,
+    consumer_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    binding_revision INTEGER NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    occurrence_id TEXT NULL,
+    wake_nonce TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'claimed', 'dispatching', 'admitted', 'confirmed',
+        'deferred', 'dropped', 'unconfirmed', 'interrupted',
+        'recovered_dismissed', 'recovered_retried', 'failed'
+    )),
+    observed_evidence TEXT NULL CHECK (observed_evidence IS NULL OR observed_evidence IN (
+        'host_enqueue_accepted', 'host_turn_started',
+        'payload_marker_observed', 'provider_response_observed'
+    )),
+    correlation_json TEXT NULL,
+    host_ref TEXT NULL,
+    turn_outcome TEXT NULL CHECK (turn_outcome IS NULL OR turn_outcome IN (
+        'completed', 'failed', 'aborted', 'unknown'
+    )),
+    error_code TEXT NULL,
+    reason TEXT NULL,
+    claim_expires_at TEXT NULL,
+    claim_expires_at_ms INTEGER NULL,
+    confirmation_deadline_at TEXT NULL,
+    confirmation_deadline_at_ms INTEGER NULL,
+    created_at TEXT NOT NULL,
+    dispatched_at TEXT NULL,
+    confirmed_at TEXT NULL,
+    settled_at TEXT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_wake_attempts_session_state
+    ON wake_attempts (harness, host_profile, session_id, state);
+CREATE INDEX idx_wake_attempts_consumer_state
+    ON wake_attempts (consumer_id, state);
+CREATE INDEX idx_wake_attempts_attachment
+    ON wake_attempts (attachment_id, state);
+CREATE INDEX idx_wake_attempts_confirm_deadline
+    ON wake_attempts (state, confirmation_deadline_at_ms)
+    WHERE confirmation_deadline_at_ms IS NOT NULL;
+
+CREATE TABLE wake_attempt_deliveries (
+    attempt_id TEXT NOT NULL REFERENCES wake_attempts(attempt_id) ON DELETE CASCADE,
+    delivery_id INTEGER NOT NULL,
+    PRIMARY KEY (attempt_id, delivery_id)
+);
+
+CREATE INDEX idx_wake_attempt_deliveries_delivery
+    ON wake_attempt_deliveries (delivery_id);
+
+CREATE TABLE wake_handoffs (
+    handoff_token TEXT PRIMARY KEY,
+    attempt_id TEXT NOT NULL REFERENCES wake_attempts(attempt_id) ON DELETE CASCADE,
+    occurrence_id TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    owner_epoch INTEGER NOT NULL,
+    expires_at TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    consumed_at TEXT NULL,
+    consumed_by_attachment_id TEXT NULL
+);
+
+CREATE TABLE wake_suppressions (
+    suppression_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL,
+    consumer_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    attachment_id TEXT NULL,
+    attempt_id TEXT NULL,
+    outcome TEXT NOT NULL,
+    error_code TEXT NULL,
+    reason TEXT NOT NULL,
+    delivery_ids_json TEXT NOT NULL,
+    repeat_count INTEGER NOT NULL DEFAULT 1 CHECK (repeat_count >= 1),
+    UNIQUE (harness, host_profile, session_id, consumer_id, outcome, reason)
+);
+
+CREATE INDEX idx_wake_suppressions_recorded_at
+    ON wake_suppressions (recorded_at_ms DESC, suppression_id DESC);
+CREATE INDEX idx_wake_suppressions_session
+    ON wake_suppressions (harness, host_profile, session_id, recorded_at_ms DESC, suppression_id DESC);
+CREATE INDEX idx_wake_suppressions_consumer
+    ON wake_suppressions (consumer_id, recorded_at_ms DESC, suppression_id DESC);
+
+CREATE TABLE wake_retry_exemptions (
+    delivery_id INTEGER PRIMARY KEY,
+    consumer_id TEXT NOT NULL,
+    granted_at TEXT NOT NULL
+);
+"#;
+
 #[derive(Debug, Clone)]
 pub struct StoreMeta {
     pub schema_version: i32,
@@ -453,16 +608,24 @@ fn validate_existing_store(conn: &Connection, run_quick_check: bool) -> Result<S
     Ok(meta)
 }
 
-fn apply_v1_to_v2_migration_on_conn(conn: &mut Connection) -> Result<()> {
+fn apply_migrations_to_current_on_conn(conn: &mut Connection) -> Result<()> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| map_sqlite_err(e, "migrate v1->v2 begin immediate"))?;
-    let current_version: i32 = tx
+        .map_err(|e| map_sqlite_err(e, "migrate begin immediate"))?;
+    let mut current_version: i32 = tx
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(|e| map_sqlite_err(e, "migrate read user_version"))?;
     if current_version == 1 {
         tx.execute_batch(SCHEMA_V2_TABLES_SQL)
             .map_err(|e| map_sqlite_err(e, "migrate v1->v2 create tables"))?;
+        current_version = 2;
+    }
+    if current_version == 2 {
+        tx.execute_batch(SCHEMA_V3_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "migrate v2->v3 create tables"))?;
+        current_version = 3;
+    }
+    if current_version == SCHEMA_VERSION {
         tx.execute(
             "UPDATE store_meta SET schema_version = ?1 WHERE singleton = 1",
             params![SCHEMA_VERSION],
@@ -472,13 +635,13 @@ fn apply_v1_to_v2_migration_on_conn(conn: &mut Connection) -> Result<()> {
             .map_err(|e| map_sqlite_err(e, "migrate set user_version"))?;
     }
     tx.commit()
-        .map_err(|e| map_sqlite_err(e, "migrate v1->v2 commit"))?;
+        .map_err(|e| map_sqlite_err(e, "migrate commit"))?;
     Ok(())
 }
 
-/// Migrates an existing v1 store to v2 under exclusive `migrate.lock` on write paths only.
-/// Preserves `store_incarnation_id` and all existing deliveries/cursors/receipts.
-pub(crate) fn migrate_existing_v1_to_v2_if_needed(paths: &ProfilePaths) -> Result<()> {
+/// Migrates an existing v1/v2 store to `SCHEMA_VERSION` (`3`) under exclusive `migrate.lock` on
+/// write paths only. Preserves `store_incarnation_id` and all existing deliveries/cursors/receipts/timers.
+pub(crate) fn migrate_existing_store_to_latest_if_needed(paths: &ProfilePaths) -> Result<()> {
     if !path_exists_checked(&paths.db_path)? {
         return Ok(());
     }
@@ -492,33 +655,33 @@ pub(crate) fn migrate_existing_v1_to_v2_if_needed(paths: &ProfilePaths) -> Resul
     }
     let _exclusive = paths.acquire_exclusive_migrate_lock()?;
     let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
-    if meta.schema_version == 1 {
-        apply_v1_to_v2_migration_on_conn(&mut conn)?;
+    if meta.schema_version < SCHEMA_VERSION {
+        apply_migrations_to_current_on_conn(&mut conn)?;
         tighten_db_sidecar_perms(&paths.db_path)?;
     }
     Ok(())
 }
 
-/// Ensures the profile store exists and is at `SCHEMA_VERSION` (`2`), initializing or migrating
+/// Ensures the profile store exists and is at `SCHEMA_VERSION` (`3`), initializing or migrating
 /// under `migrate.lock` as needed. Write/init paths only.
-pub(crate) fn ensure_writable_v2_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<()> {
+pub(crate) fn ensure_writable_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<()> {
     if !path_exists_checked(&paths.db_path)? {
         init_store(paths, now)?;
         return Ok(());
     }
-    migrate_existing_v1_to_v2_if_needed(paths)
+    migrate_existing_store_to_latest_if_needed(paths)
 }
 
 /// Explicitly initializes a profile's private SQLite inbox store under `migrate.lock`.
 /// Builds the schema in a private staging file and renames it atomically into place so
 /// concurrent readers/writers never observe a half-initialized database.
-/// Idempotent when already initialized; migrates v1 stores cleanly to v2 under `migrate.lock`.
+/// Idempotent when already initialized; migrates older stores cleanly to v3 under `migrate.lock`.
 pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult> {
     let _guard = paths.acquire_exclusive_migrate_lock()?;
     if path_exists_checked(&paths.db_path)? {
         let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, true)?;
-        if meta.schema_version == 1 {
-            apply_v1_to_v2_migration_on_conn(&mut conn)?;
+        if meta.schema_version < SCHEMA_VERSION {
+            apply_migrations_to_current_on_conn(&mut conn)?;
         }
         tighten_db_sidecar_perms(&paths.db_path)?;
         return Ok(InitResult {
@@ -553,6 +716,8 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
             .map_err(|e| map_sqlite_err(e, "init schema v1"))?;
         tx.execute_batch(SCHEMA_V2_TABLES_SQL)
             .map_err(|e| map_sqlite_err(e, "init schema v2"))?;
+        tx.execute_batch(SCHEMA_V3_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "init schema v3"))?;
         tx.execute(
             "INSERT INTO store_meta (singleton, schema_version, store_incarnation_id, created_at, dedupe_retained_since) VALUES (1, ?1, ?2, ?3, ?4)",
             params![SCHEMA_VERSION, &incarnation_id, &created_at, &dedupe_floor],
@@ -715,7 +880,7 @@ pub fn publish(
     let (_canonical_jcs, canonical_sha256) =
         canonical_publish_digest(&input.event, input.requested_policy, &input.target_scope)?;
 
-    ensure_writable_v2_store(paths, now)?;
+    ensure_writable_store(paths, now)?;
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
     let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
@@ -1539,7 +1704,7 @@ pub fn ack(
     }
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "ack begin immediate"))?;
@@ -1636,6 +1801,13 @@ pub fn ack(
                 params![&ack_ts, id as i64],
             )
             .map_err(|e| map_sqlite_err(e, "ack update"))?;
+            if meta.schema_version >= 3 {
+                tx.execute(
+                    "DELETE FROM wake_retry_exemptions WHERE delivery_id = ?1",
+                    params![id as i64],
+                )
+                .map_err(|e| map_sqlite_err(e, "clear wake_retry_exemption on ack"))?;
+            }
             acknowledged.push(id);
         }
     }
@@ -1873,8 +2045,8 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
             .map_err(|e| map_sqlite_err(e, "open staging for incarnation rotation"))?;
         configure_rw_connection(&staging_conn)?;
         let meta = validate_existing_store(&staging_conn, false)?;
-        if meta.schema_version == 1 {
-            apply_v1_to_v2_migration_on_conn(&mut staging_conn)?;
+        if meta.schema_version < SCHEMA_VERSION {
+            apply_migrations_to_current_on_conn(&mut staging_conn)?;
         }
         let tx = staging_conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1890,6 +2062,84 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
             params![&revoked_at],
         )
         .map_err(|e| map_sqlite_err(e, "revoke resume grants on restore"))?;
+        // Detach backup-captured live leases/attachments and expire unused handoffs on restore so
+        // pre-backup live attachments cannot appear to own sessions in the new store incarnation.
+        tx.execute(
+            "UPDATE session_leases SET owner_attachment_id = NULL, owner_lease_expires_at = NULL, owner_lease_expires_at_ms = NULL, updated_at = ?1",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "clear live session leases on restore"))?;
+        tx.execute(
+            "UPDATE attachments SET state = 'detached', detached_at = ?1, updated_at = ?1 WHERE state = 'active'",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "detach live attachments on restore"))?;
+        // Reconcile backup-captured wake attempts so restored sessions are never wedged in flight:
+        // - `claimed` (never dispatched) returns to `deferred` + deliveries `pending`;
+        // - `dispatching`/`admitted` fails closed to `interrupted` + deliveries `interrupted`
+        //   for explicit operator `wake.recover`;
+        // - `confirmed` with NULL `turn_outcome` records `unknown` while keeping duplicate suppression.
+        tx.execute(
+            "UPDATE deliveries SET wake_status = 'pending' \
+             WHERE acked_at IS NULL AND delivery_id IN ( \
+               SELECT d.delivery_id FROM wake_attempt_deliveries d \
+               JOIN wake_attempts a ON a.attempt_id = d.attempt_id \
+               WHERE a.state = 'claimed' \
+             )",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "requeue claimed deliveries on restore"))?;
+        tx.execute(
+            "UPDATE wake_attempts \
+             SET state = 'deferred', claim_expires_at = NULL, claim_expires_at_ms = NULL, \
+                 confirmation_deadline_at = NULL, confirmation_deadline_at_ms = NULL, \
+                 reason = 'store_restored', settled_at = ?1, updated_at = ?1 \
+             WHERE state = 'claimed'",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "defer claimed attempts on restore"))?;
+        tx.execute(
+            "UPDATE deliveries SET wake_status = 'interrupted' \
+             WHERE acked_at IS NULL AND delivery_id IN ( \
+               SELECT d.delivery_id FROM wake_attempt_deliveries d \
+               JOIN wake_attempts a ON a.attempt_id = d.attempt_id \
+               WHERE a.state IN ('dispatching', 'admitted') \
+             )",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "interrupt dispatching deliveries on restore"))?;
+        tx.execute(
+            "UPDATE wake_attempts \
+             SET state = 'interrupted', confirmation_deadline_at = NULL, confirmation_deadline_at_ms = NULL, \
+                 reason = 'store_restored', settled_at = ?1, updated_at = ?1 \
+             WHERE state IN ('dispatching', 'admitted')",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "interrupt dispatching attempts on restore"))?;
+        tx.execute(
+            "UPDATE wake_attempts \
+             SET turn_outcome = 'unknown', reason = COALESCE(reason, 'store_restored'), \
+                 settled_at = COALESCE(settled_at, ?1), updated_at = ?1 \
+             WHERE state = 'confirmed' AND turn_outcome IS NULL",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "settle confirmed unknown attempts on restore"))?;
+        tx.execute(
+            "UPDATE deliveries SET wake_status = 'not_eligible' \
+             WHERE acked_at IS NOT NULL AND wake_status = 'claimed'",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "clean acked claimed deliveries on restore"))?;
+        tx.execute(
+            "UPDATE deliveries SET wake_status = 'suppressed_unconfirmed' \
+             WHERE acked_at IS NOT NULL AND wake_status IN ('dispatching', 'admitted')",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "clean acked dispatching deliveries on restore"))?;
+        tx.execute("DELETE FROM wake_retry_exemptions", [])
+            .map_err(|e| map_sqlite_err(e, "clear wake_retry_exemptions on restore"))?;
+        tx.execute("DELETE FROM wake_handoffs WHERE consumed_at IS NULL", [])
+            .map_err(|e| map_sqlite_err(e, "clear unconsumed wake handoffs on restore"))?;
         tx.commit()
             .map_err(|e| map_sqlite_err(e, "rotate incarnation commit"))?;
         let _ = staging_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1948,7 +2198,7 @@ pub fn prune_dedupe(
     }
 
     let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (mut conn, meta) = open_existing_rw_checked(&paths.db_path, false)?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "prune begin immediate"))?;
@@ -1973,6 +2223,14 @@ pub fn prune_dedupe(
     } else {
         0
     };
+
+    if meta.schema_version >= 3 {
+        tx.execute(
+            "DELETE FROM wake_suppressions WHERE recorded_at_ms < ?1",
+            params![cutoff_ms],
+        )
+        .map_err(|e| map_sqlite_err(e, "prune expired wake_suppressions"))?;
+    }
 
     // Only prune receipts whose acceptance AND occurred_at are strictly older than `cutoff_ms`,
     // guaranteeing that any retry of a pruned receipt has `occurred_at < dedupe_retained_since`
