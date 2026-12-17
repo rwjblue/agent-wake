@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   check:
+    timeout-minutes: 15
     strategy:
       matrix:
         os: [ubuntu-24.04, macos-15]
@@ -19,4 +20,4 @@ jobs:
         with:
           persist-credentials: false
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3
-      - run: mise run check
+      - run: ./scripts/ci-check.sh mise run check

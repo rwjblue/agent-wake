@@ -16,8 +16,8 @@ use crate::model::{
 use crate::notice::render_static_notice;
 use crate::paths::ProfilePaths;
 use crate::store::{
-    format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err, open_existing_rw_checked,
-    tighten_db_sidecar_perms, truncate_to_millis,
+    format_utc_rfc3339_ms, generate_prefixed_id, map_sqlite_err, tighten_db_sidecar_perms,
+    truncate_to_millis,
 };
 use crate::validate::{
     sanitize_for_display, validate_claim_ttl_seconds, validate_confirmation_threshold,
@@ -27,7 +27,7 @@ use crate::validate::{
 
 use super::{
     AttachmentRow, LeaseRow, consume_wake_retry_exemptions, count_visible_unread,
-    load_attempt_delivery_ids, load_lease, prepare_existing_v3_store, record_suppression,
+    load_attempt_delivery_ids, load_lease, open_existing_v3_rw, record_suppression,
     set_deliveries_wake_status, sweep_expired_tx, verify_fenced_attachment,
     verify_store_incarnation,
 };
@@ -234,9 +234,8 @@ pub fn wake_claim(
     let claim_ttl = validate_claim_ttl_seconds(req.claim_ttl_seconds)?;
     let cfg = ProfileConfig::load_optional(&paths.config_path)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let claim_exp = truncate_to_millis(now + Duration::seconds(claim_ttl as i64));
@@ -790,9 +789,8 @@ pub fn wake_defer(
     validate_consumer_id(&req.consumer_id)?;
     validate_short_token("reason", &req.reason, 128)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
 
     let tx = conn
@@ -873,9 +871,8 @@ pub fn wake_mark_dispatching(
     let conf_timeout_secs =
         validate_confirmation_timeout_seconds(cfg.confirmation_timeout_seconds)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let conf_deadline = truncate_to_millis(now + Duration::seconds(conf_timeout_secs as i64));
@@ -1014,9 +1011,8 @@ pub(crate) fn wake_verify_dispatching_guards(
     validate_opaque_id("attempt_id", &req.attempt_id)?;
     validate_opaque_id("attachment_id", &req.attachment_id)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
 
     let tx = conn
@@ -1078,9 +1074,8 @@ pub fn wake_release_unsent(
     validate_opaque_id("attachment_id", &req.attachment_id)?;
     validate_short_token("reason", &req.reason, 128)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -1177,9 +1172,8 @@ pub fn wake_report(
     let conf_timeout_secs =
         validate_confirmation_timeout_seconds(cfg.confirmation_timeout_seconds)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let conf_deadline = truncate_to_millis(now + Duration::seconds(conf_timeout_secs as i64));
@@ -1422,9 +1416,8 @@ pub fn wake_confirm(
     }
     validate_confirmation_threshold(req.observed_evidence)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -1543,9 +1536,8 @@ pub fn wake_turn_settled(
         validate_short_token("reason", r, 128)?;
     }
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 
@@ -1658,9 +1650,8 @@ pub fn wake_recover(
     validate_consumer_id(&req.consumer_id)?;
     validate_opaque_id("attempt_id", &req.attempt_id)?;
 
-    prepare_existing_v3_store(paths, &req.expected_store_incarnation_id)?;
-    let _shared = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared, mut conn, _meta) =
+        open_existing_v3_rw(paths, &req.expected_store_incarnation_id)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
 

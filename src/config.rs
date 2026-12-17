@@ -250,7 +250,7 @@ impl ProfileConfig {
         }
         for p in &self.wake_surface_policies {
             validate_short_token("harness", &p.harness, 64)?;
-            validate_short_token("host_profile", &p.host_profile, 64)?;
+            validate_short_token("host_profile", &p.host_profile, 256)?;
             validate_short_token("surface_mode", &p.surface_mode, 64)?;
         }
         if self.confirmation_timeout_seconds.is_some() {

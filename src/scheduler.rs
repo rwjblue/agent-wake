@@ -6,6 +6,8 @@ use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
@@ -19,9 +21,8 @@ use crate::paths::{
     ProfilePaths, ReadLockState, open_private_rw, path_exists_checked, set_file_private_perms,
 };
 use crate::store::{
-    format_utc_rfc3339, generate_prefixed_id, map_sqlite_err,
-    migrate_existing_store_to_latest_if_needed, open_existing_rw_checked, open_readonly_checked,
-    tighten_db_sidecar_perms,
+    format_utc_rfc3339, generate_prefixed_id, map_sqlite_err, open_existing_latest_rw,
+    open_readonly_checked, tighten_db_sidecar_perms,
 };
 use crate::timers::reconstruct_session_ref;
 
@@ -33,8 +34,60 @@ const SCHEDULER_PRODUCER_NAMESPACE: &str = "agent-wake:scheduler";
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
+static STOP_PIPE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(unix)]
+#[inline]
+unsafe fn get_errno() -> libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location()
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error()
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+unsafe fn set_errno(val: libc::c_int) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        *libc::__error() = val;
+    }
+}
+
+#[cfg(unix)]
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    let saved_errno = unsafe { get_errno() };
     STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let fd = STOP_PIPE_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = b's';
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+    unsafe { set_errno(saved_errno) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,10 +216,7 @@ where
         });
     }
 
-    migrate_existing_store_to_latest_if_needed(paths)?;
-
-    let _shared_lock = paths.acquire_shared_migrate_lock()?;
-    let (mut conn, _meta) = open_existing_rw_checked(&paths.db_path, false)?;
+    let (_shared_lock, mut conn, _meta) = open_existing_latest_rw(paths)?;
 
     let candidate_ids: Vec<String> = {
         let mut stmt = conn
@@ -770,8 +820,10 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
         ));
     };
 
+    #[cfg(unix)]
+    let stop_pipe = StopSignalPipe::install()?;
+    #[cfg(not(unix))]
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-    install_stop_handlers();
 
     let _cleanup = SchedulerCleanupGuard {
         paths: paths.clone(),
@@ -829,7 +881,7 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
         }
 
         #[cfg(unix)]
-        wait_on_wake_socket(wake_sock.as_ref(), wait_ms);
+        wait_on_wake_socket(wake_sock.as_ref(), stop_pipe.read_fd, wait_ms);
         #[cfg(not(unix))]
         thread::sleep(StdDuration::from_millis(wait_ms));
     }
@@ -884,6 +936,9 @@ pub fn start_background(
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Mark every inherited FD >= 3 FD_CLOEXEC so execve closes leaked pipes/sockets
+                // atomically without closing Rust's own CLOEXEC exec-error reporting pipe.
+                mark_fds_cloexec_from(3);
                 Ok(())
             });
         }
@@ -1003,19 +1058,181 @@ pub fn stop_background(paths: &ProfilePaths) -> Result<SchedulerStopResponse> {
 }
 
 #[cfg(unix)]
-fn install_stop_handlers() {
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_stop_signal as *const () as usize;
-        libc::sigemptyset(&mut sa.sa_mask);
-        sa.sa_flags = 0;
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+struct StopSignalPipe {
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+    prev_sigterm: libc::sigaction,
+    prev_sigint: libc::sigaction,
+}
+
+#[cfg(unix)]
+impl StopSignalPipe {
+    fn install() -> Result<Self> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(ApiError::new(
+                ErrorCode::ServiceUnavailable,
+                format!("Failed to create scheduler stop self-pipe: {}", err),
+            ));
+        }
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        for &fd in &[read_fd, write_fd] {
+            if unsafe { configure_nonblock_cloexec(fd) }.is_err() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return Err(ApiError::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!("Failed to configure scheduler stop self-pipe: {}", err),
+                ));
+            }
+        }
+
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        STOP_PIPE_WRITE_FD.store(write_fd, Ordering::Release);
+
+        let mut prev_sigterm: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut prev_sigint: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle_stop_signal as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = 0;
+            libc::sigaction(libc::SIGTERM, &sa, &mut prev_sigterm);
+            libc::sigaction(libc::SIGINT, &sa, &mut prev_sigint);
+        }
+
+        Ok(Self {
+            read_fd,
+            write_fd,
+            prev_sigterm,
+            prev_sigint,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for StopSignalPipe {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGTERM, &self.prev_sigterm, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &self.prev_sigint, std::ptr::null_mut());
+        }
+        STOP_PIPE_WRITE_FD.swap(-1, Ordering::AcqRel);
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn configure_nonblock_cloexec(fd: libc::c_int) -> std::result::Result<(), ()> {
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+        return Err(());
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        return Err(());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// Async-signal-safe helper called in `pre_exec` to mark all inherited FDs >= `min_fd` with
+/// `FD_CLOEXEC` so they close atomically on `execve` without closing Rust's exec-error pipe.
+#[cfg(unix)]
+unsafe fn mark_fds_cloexec_from(min_fd: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                min_fd as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if ret == 0 {
+            return;
+        }
+    }
+    unsafe { mark_fds_cloexec_via_rlimit(min_fd) };
+}
+
+#[cfg(unix)]
+unsafe fn mark_fds_cloexec_via_rlimit(min_fd: libc::c_int) {
+    let limit = unsafe { bounded_nofile_limit(65_536) };
+    for fd in min_fd..limit {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags != -1 && (flags & libc::FD_CLOEXEC) == 0 {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe fn bounded_nofile_limit(cap: libc::c_int) -> libc::c_int {
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 1024.min(cap);
+    }
+    if rl.rlim_cur == libc::RLIM_INFINITY {
+        return cap;
+    }
+    let cur = i32::try_from(rl.rlim_cur).unwrap_or(cap);
+    cur.clamp(3, cap)
+}
+
+/// Closes all open file descriptors `>= min_fd` in the current process.
+/// Intended for the standalone `agent-wake scheduler run` CLI entrypoint after `execve` so
+/// inherited pipes/sockets cannot remain open in a detached background daemon.
+#[cfg(unix)]
+pub(crate) fn close_inherited_fds_from(min_fd: libc::c_int) {
+    let fd_dir = if cfg!(target_os = "linux") {
+        "/proc/self/fd"
+    } else {
+        "/dev/fd"
+    };
+    if let Ok(entries) = fs::read_dir(fd_dir) {
+        let mut to_close = Vec::new();
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && let Ok(fd) = name.parse::<libc::c_int>()
+                && fd >= min_fd
+            {
+                to_close.push(fd);
+            }
+        }
+        // Drop the ReadDir handle before closing collected FDs so its own directory FD is closed
+        // cleanly first (a subsequent close on that FD simply returns EBADF).
+        for fd in to_close {
+            unsafe {
+                let _ = libc::close(fd);
+            }
+        }
+        return;
+    }
+
+    let limit = unsafe { bounded_nofile_limit(65_536) };
+    for fd in min_fd..limit {
+        unsafe {
+            let _ = libc::close(fd);
+        }
     }
 }
 
 #[cfg(not(unix))]
-fn install_stop_handlers() {}
+pub(crate) fn close_inherited_fds_from(_min_fd: i32) {}
 
 #[cfg(unix)]
 fn bind_wake_socket(paths: &ProfilePaths) -> Option<std::os::unix::net::UnixDatagram> {
@@ -1034,24 +1251,42 @@ fn bind_wake_socket(paths: &ProfilePaths) -> Option<std::os::unix::net::UnixData
 }
 
 #[cfg(unix)]
-fn wait_on_wake_socket(sock: Option<&std::os::unix::net::UnixDatagram>, timeout_ms: u64) {
+fn wait_on_wake_socket(
+    sock: Option<&std::os::unix::net::UnixDatagram>,
+    stop_read_fd: libc::c_int,
+    timeout_ms: u64,
+) {
     use std::os::unix::io::AsRawFd;
     let timeout = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
-    let Some(sock) = sock else {
-        // Use poll(NULL, 0, timeout) rather than thread::sleep so SIGTERM/SIGINT interrupts
-        // immediately with EINTR instead of waiting out the full poll interval.
-        unsafe {
-            libc::poll(std::ptr::null_mut(), 0, timeout);
-        }
+    let mut pfds = [
+        libc::pollfd {
+            fd: stop_read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: sock.map_or(-1, |s| s.as_raw_fd()),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let nfds: libc::nfds_t = if sock.is_some() { 2 } else { 1 };
+    let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+    if ret <= 0 {
         return;
-    };
-    let mut pfd = libc::pollfd {
-        fd: sock.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ret = unsafe { libc::poll(&mut pfd, 1, timeout) };
-    if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+    }
+    if (pfds[0].revents & libc::POLLIN) != 0 {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(stop_read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+    if let Some(sock) = sock
+        && (pfds[1].revents & libc::POLLIN) != 0
+    {
         let mut buf = [0u8; 64];
         while sock.recv(&mut buf).is_ok() {}
     }

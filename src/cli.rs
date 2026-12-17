@@ -1285,6 +1285,7 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 max_runtime_ms,
             } => {
                 require_operator(&caller, "scheduler run")?;
+                scheduler::close_inherited_fds_from(3);
                 scheduler::run_foreground(
                     &paths,
                     RunOptions {

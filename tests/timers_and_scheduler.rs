@@ -1851,3 +1851,116 @@ PRAGMA user_version = 1;
         .unwrap();
     assert_eq!(ver, 1, "mismatched cancel must not migrate v1 store to v2");
 }
+
+#[cfg(unix)]
+#[test]
+fn scheduler_start_closes_inherited_fds_and_self_pipe_stops_promptly() {
+    use std::os::unix::process::CommandExt;
+
+    // 1. Spawn `agent-wake scheduler start` with an inherited extra pipe write-end FD (>= 3).
+    // The detached `scheduler run` daemon must close all inherited FDs >= 3 so the parent's pipe
+    // reaches immediate EOF once `scheduler start` exits while the daemon remains alive.
+    let tmp = TempDir::new().unwrap();
+    let mut fds = [-1 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let read_fd = fds[0];
+    let write_fd = fds[1];
+    assert!(write_fd >= 3);
+    // Keep FD_CLOEXEC set in the test process so parallel tests cannot inherit write_fd;
+    // clear FD_CLOEXEC only inside this child's pre_exec so only `scheduler start` inherits it.
+    unsafe {
+        assert_eq!(libc::fcntl(read_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        assert_eq!(libc::fcntl(write_fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+    }
+
+    let mut cmd = Command::new(bin());
+    cmd.arg("--state-dir")
+        .arg(tmp.path())
+        .arg("--profile")
+        .arg("fdcheck")
+        .arg("scheduler")
+        .arg("start")
+        .arg("--json");
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(write_fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().expect("spawn agent-wake scheduler start");
+    unsafe {
+        libc::close(write_fd);
+    }
+    assert!(
+        output.status.success(),
+        "scheduler start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["started"], true);
+
+    // Wait up to 2s for read_fd to become readable/HUP (immediate EOF when daemon closed it).
+    let mut pfd = libc::pollfd {
+        fd: read_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let poll_ret = unsafe { libc::poll(&mut pfd, 1, 2_000) };
+    let mut buf = [0u8; 8];
+    let read_ret = if poll_ret > 0 {
+        unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) }
+    } else {
+        -1
+    };
+    unsafe {
+        libc::close(read_fd);
+    }
+
+    // Confirm the background daemon is still alive before stopping it.
+    let (ok_status, status_val) = run_cli_json(tmp.path(), "fdcheck", &["scheduler", "status"]);
+    let (ok_stop, stopped_val) = run_cli_json(tmp.path(), "fdcheck", &["scheduler", "stop"]);
+    assert!(
+        poll_ret > 0 && read_ret == 0,
+        "inherited pipe did not reach immediate EOF (poll_ret={}, revents={}, read_ret={}); daemon leaked FD >= 3",
+        poll_ret,
+        pfd.revents,
+        read_ret
+    );
+    assert!(ok_status, "scheduler status failed: {}", status_val);
+    assert_eq!(status_val["lock_held"], true);
+    assert_eq!(status_val["daemon_phase"], "ready");
+    assert!(ok_stop, "scheduler stop failed: {}", stopped_val);
+    assert_eq!(stopped_val["stopped"], true);
+
+    // 2. Repeated immediate start/stop cycles on a long state_dir (> SUN_LEN, no wake.sock)
+    // exercise the stop self-pipe so SIGTERM arriving before or during poll never stalls.
+    let tmp_long = TempDir::new().unwrap();
+    let deep = tmp_long
+        .path()
+        .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        .join("cccccccccccccccccccccccccccc")
+        .join("dddddddddddddddddddddddddddd");
+    fs::create_dir_all(&deep).unwrap();
+    for cycle in 0..5 {
+        let (ok_s, s_val) = run_cli_json(
+            &deep,
+            "selfpipe",
+            &["scheduler", "start", "--poll-interval-ms", "20000"],
+        );
+        assert!(ok_s, "cycle {} start failed: {}", cycle, s_val);
+        let t_stop = Instant::now();
+        let (ok_e, e_val) = run_cli_json(&deep, "selfpipe", &["scheduler", "stop"]);
+        assert!(ok_e, "cycle {} stop failed: {}", cycle, e_val);
+        assert!(
+            t_stop.elapsed() < StdDuration::from_secs(3),
+            "cycle {} stop stalled for {:?}",
+            cycle,
+            t_stop.elapsed()
+        );
+    }
+}
