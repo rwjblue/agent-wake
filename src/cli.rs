@@ -9,6 +9,7 @@ use std::str::FromStr;
 use crate::config::{BoundCallerConfig, CallerContext, ProfileConfig, RegisteredProducerConfig};
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
+use crate::mcp::{McpCapabilities, McpServer};
 use crate::model::{
     DEFAULT_INBOX_LIMIT, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT, EventInput,
     ExpireSpec, MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy,
@@ -87,15 +88,30 @@ pub struct CallerArgs {
     pub as_bound_consumer: Option<String>,
 
     /// Optional bound session harness (requires --as-bound-consumer, --bound-host-profile, --bound-session-id).
-    #[arg(long, global = true, requires = "as_bound_consumer")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_WAKE_BOUND_HARNESS",
+        requires = "as_bound_consumer"
+    )]
     pub bound_harness: Option<String>,
 
     /// Optional bound session host_profile (requires --as-bound-consumer, --bound-harness, --bound-session-id).
-    #[arg(long, global = true, requires = "as_bound_consumer")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_WAKE_BOUND_HOST_PROFILE",
+        requires = "as_bound_consumer"
+    )]
     pub bound_host_profile: Option<String>,
 
     /// Optional bound session_id (requires --as-bound-consumer, --bound-harness, --bound-host-profile).
-    #[arg(long, global = true, requires = "as_bound_consumer")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_WAKE_BOUND_SESSION_ID",
+        requires = "as_bound_consumer"
+    )]
     pub bound_session_id: Option<String>,
 
     /// Optional producer namespace override for local operator CLI publishes (never agent-wake:*).
@@ -130,6 +146,8 @@ pub enum Command {
     },
     /// Execute a single cli_direct v1 JSON wire request from stdin and write the v1 JSON response to stdout.
     Wire,
+    /// Run the portable local stdio MCP server bound to a consumer or bound-caller profile (stdout is strictly JSON-RPC 2.0).
+    Mcp,
     /// Manage local caller authority configuration (producers and bound callers).
     Config {
         #[command(subcommand)]
@@ -225,9 +243,9 @@ pub struct PublishArgs {
 
 #[derive(Debug, Args)]
 pub struct SnapshotArgs {
-    /// Consumer ID to snapshot.
+    /// Consumer ID to snapshot (defaults to bound consumer when invoked as a bound caller).
     #[arg(long)]
-    pub consumer: String,
+    pub consumer: Option<String>,
 
     /// Optional cursor floor for computing new_unread_count.
     #[arg(long)]
@@ -236,9 +254,9 @@ pub struct SnapshotArgs {
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
-    /// Consumer ID to page.
+    /// Consumer ID to page (defaults to bound consumer when invoked as a bound caller).
     #[arg(long)]
-    pub consumer: String,
+    pub consumer: Option<String>,
 
     /// Return deliveries strictly after this delivery_id (default: 0).
     #[arg(long, default_value_t = 0)]
@@ -259,9 +277,9 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct ShowArgs {
-    /// Consumer ID owning the delivery.
+    /// Consumer ID owning the delivery (defaults to bound consumer when invoked as a bound caller).
     #[arg(long)]
-    pub consumer: String,
+    pub consumer: Option<String>,
 
     /// Delivery ID to inspect.
     pub delivery_id: u64,
@@ -269,9 +287,9 @@ pub struct ShowArgs {
 
 #[derive(Debug, Args)]
 pub struct AckArgs {
-    /// Consumer ID owning the deliveries.
+    /// Consumer ID owning the deliveries (defaults to bound consumer when invoked as a bound caller).
     #[arg(long)]
-    pub consumer: String,
+    pub consumer: Option<String>,
 
     /// Expected store_incarnation_id observed from snapshot/list/show (required for manual ID ACKs).
     #[arg(long = "expected-store-incarnation")]
@@ -582,20 +600,65 @@ pub fn run_from_env() -> ExitCode {
 }
 
 fn raw_args_want_json(raw_args: &[std::ffi::OsString]) -> bool {
+    let mut wants_json = false;
+    let mut skip_value = false;
+    let mut seen_subcommand = false;
     for arg in raw_args.iter().skip(1) {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
         if arg == "--" {
             break;
         }
-        if arg == "--json" || arg == "wire" {
-            return true;
+        let Some(s) = arg.to_str() else {
+            if !seen_subcommand {
+                seen_subcommand = true;
+            }
+            continue;
+        };
+        if s == "--json" {
+            wants_json = true;
+            continue;
+        }
+        if !seen_subcommand {
+            if matches!(
+                s,
+                "--state-dir"
+                    | "--profile"
+                    | "--config"
+                    | "--as-producer"
+                    | "--as-bound-caller"
+                    | "--as-bound-consumer"
+                    | "--bound-harness"
+                    | "--bound-host-profile"
+                    | "--bound-session-id"
+            ) {
+                skip_value = true;
+                continue;
+            }
+            if s.starts_with('-') {
+                continue;
+            }
+            seen_subcommand = true;
+            if s == "mcp" {
+                // MCP stdio stdout must remain strictly JSON-RPC 2.0 protocol-only.
+                return false;
+            }
+            if s == "wire" {
+                wants_json = true;
+            }
         }
     }
-    false
+    wants_json
 }
 
 pub fn run(cli: Cli) -> ExitCode {
     if matches!(cli.command, Command::Wire) {
         return run_wire(cli);
+    }
+    if matches!(cli.command, Command::Mcp) {
+        return run_mcp(cli);
     }
 
     let json_mode = cli.json;
@@ -678,6 +741,66 @@ fn run_wire(cli: Cli) -> ExitCode {
         }
         ExitCode::from(1)
     }
+}
+
+fn run_mcp(cli: Cli) -> ExitCode {
+    // Stdout is strictly reserved for newline-delimited JSON-RPC 2.0 MCP frames.
+    // All startup and transport diagnostics go exclusively to stderr.
+    let paths = match ProfilePaths::resolve(cli.state_dir.as_deref(), &cli.profile) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "error [{}]: {}",
+                err.code,
+                sanitize_for_display(&err.message)
+            );
+            return ExitCode::from(1);
+        }
+    };
+    if cli.caller.as_producer.is_some() {
+        let err = ApiError::new(
+            ErrorCode::UnboundCaller,
+            "MCP server cannot run as a registered producer (--as-producer); pass --as-bound-caller <name> or --as-bound-consumer <consumer_id>.",
+        );
+        eprintln!(
+            "error [{}]: {}",
+            err.code,
+            sanitize_for_display(&err.message)
+        );
+        return ExitCode::from(1);
+    }
+    let caller = match resolve_caller(&cli.caller, &paths, cli.config.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "error [{}]: {}",
+                err.code,
+                sanitize_for_display(&err.message)
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let mut server = match McpServer::new(paths, caller, McpCapabilities::portable()) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "error [{}]: {}",
+                err.code,
+                sanitize_for_display(&err.message)
+            );
+            return ExitCode::from(1);
+        }
+    };
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    if let Err(err) = server.serve_stdio(stdin.lock(), stdout.lock()) {
+        eprintln!(
+            "error [service_unavailable]: MCP stdio transport error: {}",
+            sanitize_for_display(&err.to_string())
+        );
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 struct CmdOutput {
@@ -770,7 +893,8 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 Ok(CmdOutput { json, human })
             }
             EventsCommand::Snapshot(args) => {
-                let resp = store::snapshot(&paths, &caller, &args.consumer, args.after_cursor)?;
+                let consumer = resolve_consumer_arg(args.consumer.as_deref(), &caller)?;
+                let resp = store::snapshot(&paths, &caller, &consumer, args.after_cursor)?;
                 let json = serde_json::to_value(&resp).map_err(ser_err)?;
                 let human = if resp.store_health == StoreHealth::Updating {
                     format!(
@@ -781,7 +905,7 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 } else {
                     format!(
                         "Consumer: {}\nStore health: {} (daemon_phase: {})\nStore incarnation: {}\nCursor: {}\nUnread: {} (new: {})\nActive timers: {}\n",
-                        sanitize_for_display(&args.consumer),
+                        sanitize_for_display(&consumer),
                         resp.store_health,
                         resp.daemon_phase,
                         resp.store_incarnation_id
@@ -797,8 +921,9 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 Ok(CmdOutput { json, human })
             }
             EventsCommand::List(args) => {
+                let consumer = resolve_consumer_arg(args.consumer.as_deref(), &caller)?;
                 let query = InboxQuery {
-                    consumer_id: args.consumer.clone(),
+                    consumer_id: consumer.clone(),
                     after_cursor: args.after_cursor,
                     up_to_cursor: args.up_to_cursor,
                     limit: args.limit,
@@ -821,7 +946,7 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                         .unwrap_or("<uninitialized>");
                     human.push_str(&format!(
                         "Consumer: {} (store_incarnation_id: {}, cursor: {}, items: {}, has_more: {})\n",
-                        sanitize_for_display(&args.consumer),
+                        sanitize_for_display(&consumer),
                         inc,
                         resp.cursor.unwrap_or(0),
                         deliveries.len(),
@@ -849,7 +974,8 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 Ok(CmdOutput { json, human })
             }
             EventsCommand::Show(args) => {
-                let resp = store::show(&paths, &caller, &args.consumer, args.delivery_id)?;
+                let consumer = resolve_consumer_arg(args.consumer.as_deref(), &caller)?;
+                let resp = store::show(&paths, &caller, &consumer, args.delivery_id)?;
                 let json = serde_json::to_value(&resp).map_err(ser_err)?;
                 let human = if resp.store_health == Some(StoreHealth::Updating) {
                     format!(
@@ -888,8 +1014,9 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 Ok(CmdOutput { json, human })
             }
             EventsCommand::Ack(args) => {
+                let consumer = resolve_consumer_arg(args.consumer.as_deref(), &caller)?;
                 if args.all {
-                    execute_ack_all(&paths, &caller, &args, now)
+                    execute_ack_all(&paths, &caller, &consumer, &args, now)
                 } else {
                     let expected = args.expected_store_incarnation.as_deref().ok_or_else(|| {
                         ApiError::new(
@@ -901,14 +1028,14 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                         &paths,
                         &caller,
                         expected,
-                        &args.consumer,
+                        &consumer,
                         &args.delivery_ids,
                         now,
                     )?;
                     let json = serde_json::to_value(&resp).map_err(ser_err)?;
                     let human = format!(
                         "ACK result for '{}' (store_incarnation_id: {})\n  acknowledged: {:?}\n  already_acked: {:?}\n  not_found: {:?}\n",
-                        sanitize_for_display(&args.consumer),
+                        sanitize_for_display(&consumer),
                         resp.store_incarnation_id,
                         resp.acknowledged,
                         resp.already_acked,
@@ -1289,8 +1416,21 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                 }
             }
         }
-        Command::Wire => unreachable!("handled above"),
+        Command::Wire | Command::Mcp => unreachable!("handled above"),
     }
+}
+
+fn resolve_consumer_arg(explicit: Option<&str>, caller: &CallerContext) -> Result<String> {
+    if let Some(c) = explicit {
+        return Ok(c.to_string());
+    }
+    if let CallerContext::BoundAgent { consumer_id, .. } = caller {
+        return Ok(consumer_id.clone());
+    }
+    Err(ApiError::new(
+        ErrorCode::InvalidPayload,
+        "No bound caller identity configured (set AGENT_WAKE_AS_BOUND_CALLER / AGENT_WAKE_BOUND_CONSUMER or pass --as-bound-caller / --as-bound-consumer); for local operator commands, pass --consumer <consumer_id>.",
+    ))
 }
 
 /// Implements §4.3 safe paged "ack all unread":
@@ -1299,13 +1439,14 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
 fn execute_ack_all(
     paths: &ProfilePaths,
     caller: &CallerContext,
+    consumer: &str,
     args: &AckArgs,
     now: chrono::DateTime<Utc>,
 ) -> Result<CmdOutput> {
     let res = store::ack_all(
         paths,
         caller,
-        &args.consumer,
+        consumer,
         args.expected_store_incarnation.as_deref(),
         now,
     )?;
@@ -1322,7 +1463,7 @@ fn execute_ack_all(
     let human = format!(
         "Acknowledged {} unread delivery(ies) for '{}' up to cursor {} (store_incarnation_id: {})\n",
         res.acknowledged.len(),
-        sanitize_for_display(&args.consumer),
+        sanitize_for_display(consumer),
         res.up_to_cursor,
         res.store_incarnation_id
     );
@@ -1785,7 +1926,10 @@ fn build_timer_schedule_input(
         ExpireSpec::None
     };
 
-    let requested_policy = args.policy.map(Into::into).unwrap_or(Policy::WakeIfOpen);
+    let requested_policy = args
+        .policy
+        .map(Into::into)
+        .unwrap_or_else(|| wire::default_schedule_policy(caller));
 
     let request_id = match args.request_id {
         Some(id) => id,

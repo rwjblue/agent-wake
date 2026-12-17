@@ -14,12 +14,20 @@ use crate::model::{EventInput, MAX_JSON_DEPTH, MAX_REQUEST_BYTES, Policy, Target
 /// - valid UTF-16 surrogate pairs (rejects unpaired surrogates)
 /// - finite IEEE-754 numbers only (rejects `NaN`, `Infinity`, and float overflow)
 pub fn parse_strict_json_bytes(bytes: &[u8]) -> Result<Value> {
-    if bytes.len() > MAX_REQUEST_BYTES {
+    parse_strict_json_bytes_with_limits(bytes, MAX_REQUEST_BYTES, MAX_JSON_DEPTH)
+}
+
+pub fn parse_strict_json_bytes_with_limits(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<Value> {
+    if bytes.len() > max_bytes {
         return Err(ApiError::new(
             ErrorCode::InvalidPayload,
             format!(
                 "Serialized JSON request exceeds {} byte limit (got {} bytes).",
-                MAX_REQUEST_BYTES,
+                max_bytes,
                 bytes.len()
             ),
         ));
@@ -30,21 +38,29 @@ pub fn parse_strict_json_bytes(bytes: &[u8]) -> Result<Value> {
             format!("Invalid UTF-8 in JSON payload: {}", e),
         )
     })?;
-    parse_strict_json_str(text)
+    parse_strict_json_str_with_limits(text, max_bytes, max_depth)
 }
 
 pub fn parse_strict_json_str(input: &str) -> Result<Value> {
-    if input.len() > MAX_REQUEST_BYTES {
+    parse_strict_json_str_with_limits(input, MAX_REQUEST_BYTES, MAX_JSON_DEPTH)
+}
+
+pub fn parse_strict_json_str_with_limits(
+    input: &str,
+    max_bytes: usize,
+    max_depth: usize,
+) -> Result<Value> {
+    if input.len() > max_bytes {
         return Err(ApiError::new(
             ErrorCode::InvalidPayload,
             format!(
                 "Serialized JSON request exceeds {} byte limit (got {} bytes).",
-                MAX_REQUEST_BYTES,
+                max_bytes,
                 input.len()
             ),
         ));
     }
-    let mut parser = StrictJsonParser::new(input);
+    let mut parser = StrictJsonParser::new(input, max_depth);
     let value = parser.parse_value(0)?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
@@ -59,18 +75,29 @@ pub fn parse_strict_json_str(input: &str) -> Result<Value> {
     Ok(value)
 }
 
+/// Computes the maximum container nesting depth of a parsed JSON value (`0` for primitives).
+pub fn json_nesting_depth(val: &Value) -> usize {
+    match val {
+        Value::Object(map) => 1 + map.values().map(json_nesting_depth).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(json_nesting_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 struct StrictJsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    max_depth: usize,
 }
 
 impl<'a> StrictJsonParser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, max_depth: usize) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            max_depth,
         }
     }
 
@@ -127,10 +154,10 @@ impl<'a> StrictJsonParser<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<Value> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(ApiError::new(
                 ErrorCode::InvalidPayload,
-                format!("JSON nesting depth exceeds maximum of {}.", MAX_JSON_DEPTH),
+                format!("JSON nesting depth exceeds maximum of {}.", self.max_depth),
             ));
         }
         self.pos += 1; // consume '{'
@@ -186,10 +213,10 @@ impl<'a> StrictJsonParser<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<Value> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(ApiError::new(
                 ErrorCode::InvalidPayload,
-                format!("JSON nesting depth exceeds maximum of {}.", MAX_JSON_DEPTH),
+                format!("JSON nesting depth exceeds maximum of {}.", self.max_depth),
             ));
         }
         self.pos += 1; // consume '['

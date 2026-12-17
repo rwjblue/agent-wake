@@ -638,4 +638,36 @@ fn cli_json_argument_errors_emit_structured_json_and_exit_one() {
     assert_eq!(jw["protocol_version"], 1);
     assert_eq!(jw["ok"], false);
     assert_eq!(jw["error"]["code"], "invalid_payload");
+
+    // Option values literally equal to "mcp" on non-MCP commands still emit JSON errors on stdout
+    let bad_consumer_mcp = run_cli(
+        state,
+        &["events", "list", "--consumer", "mcp", "--json", "--bogus"],
+        None,
+    );
+    assert_eq!(bad_consumer_mcp.status.code(), Some(1));
+    let jc = parse_stdout_json(&bad_consumer_mcp);
+    assert_eq!(jc["protocol_version"], 1);
+    assert_eq!(jc["ok"], false);
+    assert_eq!(jc["error"]["code"], "invalid_payload");
+
+    let bad_summary_mcp = run_cli(
+        state,
+        &[
+            "events",
+            "publish",
+            "--consumer",
+            "inbox:ops",
+            "--summary",
+            "mcp",
+            "--json",
+            "--bogus",
+        ],
+        None,
+    );
+    assert_eq!(bad_summary_mcp.status.code(), Some(1));
+    let js = parse_stdout_json(&bad_summary_mcp);
+    assert_eq!(js["protocol_version"], 1);
+    assert_eq!(js["ok"], false);
+    assert_eq!(js["error"]["code"], "invalid_payload");
 }
