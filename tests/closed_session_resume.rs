@@ -1533,3 +1533,305 @@ fn resume_register_preserves_explicit_launcher_id_and_pending_ignores_released_p
         Some("launcher-b")
     );
 }
+
+#[test]
+fn resume_claim_enforces_bound_adapter_allowed_consumers() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    let init = store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let sfile = dir.path().join("sess-alpha.jsonl");
+    fs::write(&sfile, "{}\n").unwrap();
+
+    let sr = SessionRef {
+        harness: "scoped".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-alpha".to_string(),
+    };
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "scoped:alpha".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: sfile.to_str().unwrap().to_string(),
+            exclusion_key: "scoped:alpha:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_due_resume_timer(&paths, &op, &sr, "scoped:alpha", "req-alpha", 600, now);
+
+    let pending = resume_pending(&paths, &op, now).unwrap();
+    assert_eq!(pending.candidates.len(), 1);
+    let cand = &pending.candidates[0];
+
+    let unauthorized_adapter = CallerContext::BoundAdapter {
+        harness: "scoped".to_string(),
+        allowed_consumers: Some(vec!["scoped:beta".to_string()]),
+        session_ref: None,
+    };
+    let err = resume_claim(
+        &paths,
+        &unauthorized_adapter,
+        &ResumeClaimRequest {
+            expected_store_incarnation_id: init.store_incarnation_id.clone(),
+            launcher_id: "lnch_unauth".to_string(),
+            occurrence_id: cand.occurrence_id.clone(),
+            resume_grant_id: cand.resume_grant_id.clone(),
+            session_ref: sr.clone(),
+            writer_exclusion: Some(WriterExclusionInfo {
+                exclusion_key: "scoped:alpha:key".to_string(),
+                mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                held_by_launcher: true,
+                handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            }),
+            handoff_ttl_seconds: Some(60),
+        },
+        now,
+    )
+    .expect_err("adapter restricted to scoped:beta must not claim scoped:alpha's resume grant");
+    assert_eq!(err.code, ErrorCode::ConsumerUnauthorized);
+
+    // Verify no grant consumption, no suppression, no launch log, and no lease mutation occurred.
+    let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    let consumed: Option<String> = conn
+        .query_row(
+            "SELECT consumed_at FROM resume_grants WHERE grant_id = ?1",
+            rusqlite::params![&cand.resume_grant_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        consumed.is_none(),
+        "unauthorized claim must not consume grant"
+    );
+    let suppressions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM wake_suppressions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        suppressions, 0,
+        "unauthorized claim must not write suppressions"
+    );
+    let launch_logs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resume_launch_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        launch_logs, 0,
+        "unauthorized claim must not reserve launch log capacity"
+    );
+    let leases: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_leases", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(leases, 0, "unauthorized claim must not take session lease");
+    drop(conn);
+
+    // Authorized adapter for scoped:alpha can still claim cleanly.
+    let authorized_adapter = CallerContext::BoundAdapter {
+        harness: "scoped".to_string(),
+        allowed_consumers: Some(vec!["scoped:alpha".to_string()]),
+        session_ref: None,
+    };
+    let claimed = resume_claim(
+        &paths,
+        &authorized_adapter,
+        &ResumeClaimRequest {
+            expected_store_incarnation_id: init.store_incarnation_id,
+            launcher_id: "lnch_auth".to_string(),
+            occurrence_id: cand.occurrence_id.clone(),
+            resume_grant_id: cand.resume_grant_id.clone(),
+            session_ref: sr,
+            writer_exclusion: Some(WriterExclusionInfo {
+                exclusion_key: "scoped:alpha:key".to_string(),
+                mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                held_by_launcher: true,
+                handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            }),
+            handoff_ttl_seconds: Some(60),
+        },
+        now,
+    )
+    .expect("adapter authorized for scoped:alpha should claim cleanly");
+    assert!(claimed.ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduler_stop_cancels_long_running_resume_child_and_reconciles() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let sfile = dir.path().join("sess-long.jsonl");
+    fs::write(&sfile, "{}\n").unwrap();
+    let pid_file = dir.path().join("child.pid");
+
+    // Child ignores SIGTERM and sleeps for 60s to verify scheduler stop escalates to SIGKILL,
+    // reaps the child, reconciles the attempt, and releases scheduler.lock within the 5s window.
+    let child_script = dir.path().join("long-child.sh");
+    write_executable_script(
+        &child_script,
+        &format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"{}\"\nwhile true; do sleep 1; done\n",
+            pid_file.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::default();
+    cfg.resume_launchers.insert(
+        "long-launcher".to_string(),
+        ResumeLauncherConfig {
+            enabled: true,
+            harness: "slow".to_string(),
+            host_profile: None,
+            executable: child_script.to_str().unwrap().to_string(),
+            args: vec!["{session_path}".to_string()],
+            env: BTreeMap::new(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            stdin_mode: LauncherStdinMode::Null,
+            timeout_seconds: 120,
+            max_launches_per_hour: 10,
+        },
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let sr = SessionRef {
+        harness: "slow".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-long".to_string(),
+    };
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "slow:sess".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: sfile.to_str().unwrap().to_string(),
+            exclusion_key: "slow:sess:key".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: Some("long-launcher".to_string()),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_due_resume_timer(&paths, &op, &sr, "slow:sess", "req-long", 600, now);
+
+    // Start background scheduler using the real agent-wake CLI binary.
+    let start_out = Command::new(env!("CARGO_BIN_EXE_agent-wake"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "--json",
+            "scheduler",
+            "start",
+            "--poll-interval-ms",
+            "50",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "scheduler start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    // Wait until the supervised child has written its PID file and is running.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let child_pid: i32 = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for scheduler to spawn resume child"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    // Stop scheduler via CLI (internally calls stop_background with a 5s lock-release timeout).
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_agent-wake"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "--json",
+            "scheduler",
+            "stop",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "scheduler stop must succeed promptly while a long-running resume child is active: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    assert!(
+        !paths.is_scheduler_lock_held().unwrap(),
+        "scheduler.lock must be released after scheduler stop"
+    );
+
+    // Child must have been terminated and reaped.
+    let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+    assert!(
+        !alive,
+        "supervised child PID {} must not remain alive after scheduler stop",
+        child_pid
+    );
+
+    // Attempt must be fail-closed reconciled as interrupted with shutdown cancellation reason,
+    // session lease must be cleared, and exclusive writer lock must be released.
+    let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    let (state, reason): (String, Option<String>) = conn
+        .query_row(
+            "SELECT state, reason FROM wake_attempts ORDER BY created_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, "interrupted");
+    assert_eq!(
+        reason.as_deref(),
+        Some("resume_child_cancelled_on_shutdown")
+    );
+    let active_owner: Option<String> = conn
+        .query_row(
+            "SELECT owner_attachment_id FROM session_leases WHERE session_id = 'sess-long'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        active_owner.is_none(),
+        "session lease owner must be cleared after cancelled resume reconciliation"
+    );
+    drop(conn);
+
+    let shared = try_acquire_shared_writer_lock(
+        &paths,
+        "slow:sess:key",
+        ExclusionMechanism::SqliteDeleteSharedExclusive,
+    )
+    .unwrap();
+    assert!(
+        shared.is_some(),
+        "writer lock must be released after scheduler stop reaps child"
+    );
+}

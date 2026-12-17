@@ -129,6 +129,34 @@ pub fn run_single_candidate(
     store_incarnation_id: &str,
     cand: &PendingResumeCandidate,
 ) -> Result<ResumeDispatchOutcome> {
+    run_single_candidate_with_cancel(paths, caller, store_incarnation_id, cand, &|| false)
+}
+
+/// Executes one closed-session resume candidate while observing `should_cancel` so scheduler
+/// shutdown can promptly terminate, reap, and reconcile active child launches before exiting.
+pub fn run_single_candidate_with_cancel(
+    paths: &ProfilePaths,
+    caller: &CallerContext,
+    store_incarnation_id: &str,
+    cand: &PendingResumeCandidate,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<ResumeDispatchOutcome> {
+    if should_cancel() {
+        return Ok(ResumeDispatchOutcome {
+            occurrence_id: cand.occurrence_id.clone(),
+            delivery_id: cand.delivery_id,
+            consumer_id: cand.consumer_id.clone(),
+            session_ref: cand.session_ref.clone(),
+            outcome: "cancelled".to_string(),
+            launcher_id: cand.resolved_launcher_id.clone(),
+            attempt_id: None,
+            attempt_state: None,
+            error_code: None,
+            reason: Some("scheduler_shutdown_before_claim".to_string()),
+            child_exit_code: None,
+        });
+    }
+
     let now = Utc::now();
     let cfg = ProfileConfig::load_optional(&paths.config_path)?;
 
@@ -453,15 +481,19 @@ pub fn run_single_candidate(
         }
     };
 
-    // 3. Immediate pre-spawn recheck of grace deadline, workspace, target artifact, and executable.
+    // 3. Immediate pre-spawn recheck of shutdown cancellation, grace deadline, workspace, target artifact, and executable.
     let pre_spawn_now = Utc::now();
-    let pre_spawn_failure = verify_pre_spawn_target(
-        &reg.workspace_path,
-        &reg.session_path,
-        launcher_cfg,
-        &cand.grace_until,
-        pre_spawn_now,
-    );
+    let pre_spawn_failure = if should_cancel() {
+        Some("scheduler_shutdown_before_spawn".to_string())
+    } else {
+        verify_pre_spawn_target(
+            &reg.workspace_path,
+            &reg.session_path,
+            launcher_cfg,
+            &cand.grace_until,
+            pre_spawn_now,
+        )
+    };
     if let Some(fail_reason) = pre_spawn_failure {
         let _ = wake_release_unsent(
             paths,
@@ -495,16 +527,25 @@ pub fn run_single_candidate(
             true,
             Utc::now(),
         );
+        let is_cancelled = fail_reason == "scheduler_shutdown_before_spawn";
         return Ok(ResumeDispatchOutcome {
             occurrence_id: cand.occurrence_id.clone(),
             delivery_id: cand.delivery_id,
             consumer_id: cand.consumer_id.clone(),
             session_ref: cand.session_ref.clone(),
-            outcome: "failed_precheck".to_string(),
+            outcome: if is_cancelled {
+                "cancelled".to_string()
+            } else {
+                "failed_precheck".to_string()
+            },
             launcher_id: Some(launcher_config_id.to_string()),
             attempt_id: Some(claim.attempt_id),
             attempt_state: Some(AttemptState::Deferred),
-            error_code: Some(ErrorCode::NotFound.as_str().to_string()),
+            error_code: if is_cancelled {
+                None
+            } else {
+                Some(ErrorCode::NotFound.as_str().to_string())
+            },
             reason: Some(fail_reason),
             child_exit_code: None,
         });
@@ -632,10 +673,12 @@ pub fn run_single_candidate(
         }
     };
 
-    // 6. Supervise child while continuously holding `writer_lock` and `_handoff_handles` until child exits or times out.
-    let (exit_code, timed_out) = wait_for_child_bounded(
+    // 6. Supervise child while continuously holding `writer_lock` and `_handoff_handles` until
+    //    child exits, times out, or scheduler shutdown cancels supervision.
+    let (exit_code, stop_reason) = wait_for_child_bounded(
         &mut child,
         StdDuration::from_secs(launcher_cfg.timeout_seconds),
+        should_cancel,
     );
 
     // 7. Reconcile final durable attempt state BEFORE releasing `writer_lock`.
@@ -646,7 +689,7 @@ pub fn run_single_candidate(
         &cand.consumer_id,
         &cand.session_ref,
         &launcher_run_id,
-        timed_out,
+        stop_reason,
         exit_code,
         Utc::now(),
     )?;
@@ -852,28 +895,42 @@ fn spawn_supervised_child(
     }
 }
 
-fn wait_for_child_bounded(child: &mut Child, timeout: StdDuration) -> (Option<i32>, bool) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildStopReason {
+    Exited,
+    TimedOut,
+    Cancelled,
+}
+
+fn wait_for_child_bounded(
+    child: &mut Child,
+    timeout: StdDuration,
+    should_cancel: &dyn Fn() -> bool,
+) -> (Option<i32>, ChildStopReason) {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return (status.code(), false),
+            Ok(Some(status)) => return (status.code(), ChildStopReason::Exited),
             Ok(None) => {
+                if should_cancel() {
+                    let code = terminate_child(child, StdDuration::from_millis(1500));
+                    return (code, ChildStopReason::Cancelled);
+                }
                 if started.elapsed() >= timeout {
-                    terminate_child(child);
-                    let code = child.wait().ok().and_then(|s| s.code());
-                    return (code, true);
+                    let code = terminate_child(child, StdDuration::from_secs(2));
+                    return (code, ChildStopReason::TimedOut);
                 }
                 thread::sleep(StdDuration::from_millis(25));
             }
             Err(_) => {
                 let code = child.wait().ok().and_then(|s| s.code());
-                return (code, false);
+                return (code, ChildStopReason::Exited);
             }
         }
     }
 }
 
-fn terminate_child(child: &mut Child) {
+fn terminate_child(child: &mut Child, grace: StdDuration) -> Option<i32> {
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;
@@ -881,16 +938,17 @@ fn terminate_child(child: &mut Child) {
             unsafe {
                 let _ = libc::kill(pid, libc::SIGTERM);
             }
-            let deadline = Instant::now() + StdDuration::from_secs(2);
+            let deadline = Instant::now() + grace;
             while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    return;
+                if let Ok(Some(status)) = child.try_wait() {
+                    return status.code();
                 }
                 thread::sleep(StdDuration::from_millis(25));
             }
         }
     }
     let _ = child.kill();
+    child.wait().ok().and_then(|s| s.code())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,7 +959,7 @@ fn reconcile_after_child_exit(
     consumer_id: &str,
     sr: &SessionRef,
     launcher_run_id: &str,
-    timed_out: bool,
+    stop_reason: ChildStopReason,
     exit_code: Option<i32>,
     now: DateTime<Utc>,
 ) -> Result<(AttemptState, String, Option<String>)> {
@@ -980,15 +1038,15 @@ fn reconcile_after_child_exit(
             existing_reason,
         ),
         AttemptState::Dispatching | AttemptState::Admitted | AttemptState::Claimed => {
-            let reason = if timed_out {
-                "resume_child_timed_out".to_string()
-            } else {
-                format!(
+            let reason = match stop_reason {
+                ChildStopReason::Cancelled => "resume_child_cancelled_on_shutdown".to_string(),
+                ChildStopReason::TimedOut => "resume_child_timed_out".to_string(),
+                ChildStopReason::Exited => format!(
                     "resume_child_exited_unconfirmed_{}",
                     exit_code
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "signal".to_string())
-                )
+                ),
             };
             let ids = load_attempt_delivery_ids(&tx, attempt_id)?;
             tx.execute(

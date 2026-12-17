@@ -1371,13 +1371,13 @@ impl CallerContext {
     }
 
     /// Authorizes `resume.claim` and closed-session launcher execution.
-    pub fn authorize_resume_claim(&self, sr: &SessionRef) -> Result<()> {
+    pub fn authorize_resume_claim(&self, sr: &SessionRef, consumer_id: Option<&str>) -> Result<()> {
         match self {
             Self::LocalOperatorCli { .. } | Self::InternalScheduler => Ok(()),
             Self::BoundAdapter {
                 harness,
+                allowed_consumers,
                 session_ref,
-                ..
             } => {
                 if sr.harness != *harness {
                     return Err(ApiError::new(
@@ -1395,6 +1395,18 @@ impl CallerContext {
                     return Err(ApiError::new(
                         ErrorCode::SessionMismatch,
                         "Bound adapter cannot claim closed-session resume for a different session_ref.",
+                    ));
+                }
+                if let (Some(allowed), Some(cid)) = (allowed_consumers, consumer_id)
+                    && !allowed.iter().any(|a| a == cid)
+                {
+                    return Err(ApiError::new(
+                        ErrorCode::ConsumerUnauthorized,
+                        format!(
+                            "Bound adapter '{}' is not authorized for consumer '{}'.",
+                            sanitize_for_display(harness),
+                            sanitize_for_display(cid)
+                        ),
                     ));
                 }
                 Ok(())

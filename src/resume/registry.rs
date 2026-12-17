@@ -274,7 +274,7 @@ pub fn resume_unregister(
     if let Some(reg) = &existing {
         caller.authorize_resume_register(&reg.session_ref, &reg.consumer_id)?;
     } else {
-        caller.authorize_resume_claim(&req.session_ref)?;
+        caller.authorize_resume_claim(&req.session_ref, None)?;
     }
 
     let (removed, archived) = if req.archive_only {
@@ -898,7 +898,7 @@ pub fn resume_claim(
         req.handoff_ttl_seconds
             .or(Some(DEFAULT_RESUME_HANDOFF_TTL_SECONDS)),
     )?;
-    caller.authorize_resume_claim(&req.session_ref)?;
+    caller.authorize_resume_claim(&req.session_ref, None)?;
 
     let cfg = ProfileConfig::load_optional(&paths.config_path)?;
     let (_shared, mut conn, _meta) =
@@ -964,6 +964,9 @@ pub fn resume_claim(
         })?;
     let delivery_id = delivery_id_i64 as u64;
 
+    // Authorize the resolved delivery consumer before performing any suppression or claim mutations.
+    caller.authorize_resume_claim(&req.session_ref, Some(&consumer_id))?;
+
     if tk != "session"
         || ph.as_deref() != Some(req.session_ref.harness.as_str())
         || php.as_deref() != Some(req.session_ref.host_profile.as_str())
@@ -1013,6 +1016,8 @@ pub fn resume_claim(
             "fallback_applied": "notify_and_inbox_only",
         })));
     };
+
+    caller.authorize_resume_claim(&req.session_ref, Some(&reg.consumer_id))?;
 
     if reg.archived {
         record_suppression(
