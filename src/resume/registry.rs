@@ -531,6 +531,20 @@ pub fn resume_pending(
         CallerContext::BoundAdapter { harness, .. } => Some(harness.as_str()),
         _ => None,
     };
+    let allowed_consumers: Option<&[String]> = match caller {
+        CallerContext::BoundAdapter {
+            allowed_consumers: Some(c),
+            ..
+        } => Some(c.as_slice()),
+        _ => None,
+    };
+    let adapter_session_ref: Option<&SessionRef> = match caller {
+        CallerContext::BoundAdapter {
+            session_ref: Some(sr),
+            ..
+        } => Some(sr),
+        _ => None,
+    };
 
     #[allow(clippy::type_complexity)]
     let rows_vec: Vec<(
@@ -612,11 +626,21 @@ pub fn resume_pending(
         {
             continue;
         }
+        if let Some(allowed) = allowed_consumers
+            && !allowed.iter().any(|a| a == &consumer_id)
+        {
+            continue;
+        }
         let sr = SessionRef {
             harness,
             host_profile,
             session_id,
         };
+        if let Some(bound_sr) = adapter_session_ref
+            && bound_sr != &sr
+        {
+            continue;
+        }
         let (status, reason, resolved_launcher_id) = classify_pending_candidate(
             &conn,
             &cfg,
@@ -1288,15 +1312,20 @@ pub fn resume_claim(
     }
 
     // 7. Enforce optional local launcher rate limit if configured in config.json.
-    if let Some((resolved_lid, lcfg)) = cfg.resolve_resume_launcher(
-        &req.session_ref.harness,
-        &req.session_ref.host_profile,
-        reg.launcher_id.as_deref(),
-    )? {
+    //    We reserve the launch slot atomically inside this same BEGIN IMMEDIATE transaction below
+    //    so concurrent workers cannot both pass the check before either records its launch.
+    let resolved_rate_limit_launcher_id: Option<String> = if let Some((resolved_lid, lcfg)) = cfg
+        .resolve_resume_launcher(
+            &req.session_ref.harness,
+            &req.session_ref.host_profile,
+            reg.launcher_id.as_deref(),
+        )? {
         let one_hour_ago_ms = now_ms - 3_600_000;
         let recent_count: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM resume_launch_log WHERE launcher_id = ?1 AND launched_at_unix_ms >= ?2",
+                "SELECT COUNT(*) FROM resume_launch_log \
+                 WHERE launcher_id = ?1 AND launched_at_unix_ms >= ?2 \
+                   AND COALESCE(outcome, '') != 'released_pre_spawn'",
                 params![resolved_lid, one_hour_ago_ms],
                 |r| r.get(0),
             )
@@ -1326,7 +1355,10 @@ pub fn resume_claim(
                 ),
             ));
         }
-    }
+        Some(resolved_lid.to_string())
+    } else {
+        None
+    };
 
     // 8. Ensure launcher_id is not currently active on a different session.
     let active_other_launcher: Option<(String, String, String)> = tx
@@ -1512,6 +1544,28 @@ pub fn resume_claim(
         ],
     )
     .map_err(|e| map_sqlite_err(e, "resume.claim insert wake_handoff"))?;
+
+    if let Some(resolved_lid) = resolved_rate_limit_launcher_id {
+        let launch_id = generate_prefixed_id("rlaunch_")?;
+        tx.execute(
+            "INSERT INTO resume_launch_log \
+             (launch_id, launcher_id, attempt_id, occurrence_id, harness, host_profile, session_id, \
+              launched_at, launched_at_unix_ms, outcome) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'claimed')",
+            params![
+                &launch_id,
+                &resolved_lid,
+                &attempt_id,
+                &req.occurrence_id,
+                &req.session_ref.harness,
+                &req.session_ref.host_profile,
+                &req.session_ref.session_id,
+                &now_s,
+                now_ms,
+            ],
+        )
+        .map_err(|e| map_sqlite_err(e, "resume.claim reserve resume_launch_log slot"))?;
+    }
 
     tx.commit()
         .map_err(|e| map_sqlite_err(e, "resume.claim commit"))?;

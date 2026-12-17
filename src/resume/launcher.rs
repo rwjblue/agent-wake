@@ -24,7 +24,7 @@ use crate::wake::{
     wake_release_unsent,
 };
 
-use super::lock::try_acquire_exclusive_writer_lock;
+use super::lock::{WriterLockGuard, try_acquire_exclusive_writer_lock};
 use super::registry::{is_executable_file, load_registration_conn, resume_claim, resume_pending};
 
 const AMBIENT_CALLER_ENV_VARS: &[&str] = &[
@@ -380,7 +380,7 @@ pub fn run_single_candidate(
     }
 
     // 1. Acquire continuous single-writer OS lock BEFORE claiming grant or spawning child.
-    let Some(_writer_lock) =
+    let Some(writer_lock) =
         try_acquire_exclusive_writer_lock(paths, &reg.exclusion_key, reg.exclusion_mechanism)?
     else {
         record_candidate_suppression(
@@ -488,6 +488,13 @@ pub fn run_single_candidate(
             },
             Utc::now(),
         );
+        let _ = update_launch_log_by_attempt(
+            paths,
+            &claim.attempt_id,
+            "released_pre_spawn",
+            true,
+            Utc::now(),
+        );
         return Ok(ResumeDispatchOutcome {
             occurrence_id: cand.occurrence_id.clone(),
             delivery_id: cand.delivery_id,
@@ -530,6 +537,13 @@ pub fn run_single_candidate(
             },
             Utc::now(),
         );
+        let _ = update_launch_log_by_attempt(
+            paths,
+            &claim.attempt_id,
+            "released_pre_spawn",
+            true,
+            Utc::now(),
+        );
         return Ok(ResumeDispatchOutcome {
             occurrence_id: cand.occurrence_id.clone(),
             delivery_id: cand.delivery_id,
@@ -545,7 +559,7 @@ pub fn run_single_candidate(
         });
     }
 
-    let launch_id = record_launch_start(
+    ensure_launch_log_started(
         paths,
         launcher_config_id,
         &claim.attempt_id,
@@ -554,17 +568,19 @@ pub fn run_single_candidate(
         Utc::now(),
     )?;
 
-    // 5. Spawn child using strictly trusted local executable, resolved args, and recorded cwd.
+    // 5. Spawn child using strictly trusted local executable, resolved args, and recorded cwd,
+    //    handing off kernel exclusion so writer safety survives unexpected launcher death.
     let spawn_result = spawn_supervised_child(
         paths,
         launcher_cfg,
+        &writer_lock,
         &reg.workspace_path,
         &reg.session_path,
         &reg.session_ref.session_id,
         &claim.handoff_token,
     );
 
-    let mut child = match spawn_result {
+    let (mut child, _handoff_handles) = match spawn_result {
         Ok(c) => c,
         Err(spawn_err) => {
             // OS refused to start the child process: the host submit boundary was NEVER crossed.
@@ -593,7 +609,13 @@ pub fn run_single_candidate(
                 },
                 Utc::now(),
             );
-            let _ = finish_launch_log(paths, &launch_id, "spawn_failed", Utc::now());
+            let _ = update_launch_log_by_attempt(
+                paths,
+                &claim.attempt_id,
+                "spawn_failed",
+                true,
+                Utc::now(),
+            );
             return Ok(ResumeDispatchOutcome {
                 occurrence_id: cand.occurrence_id.clone(),
                 delivery_id: cand.delivery_id,
@@ -610,13 +632,13 @@ pub fn run_single_candidate(
         }
     };
 
-    // 6. Supervise child while continuously holding `_writer_lock` until child exits or times out.
+    // 6. Supervise child while continuously holding `writer_lock` and `_handoff_handles` until child exits or times out.
     let (exit_code, timed_out) = wait_for_child_bounded(
         &mut child,
         StdDuration::from_secs(launcher_cfg.timeout_seconds),
     );
 
-    // 7. Reconcile final durable attempt state BEFORE releasing `_writer_lock`.
+    // 7. Reconcile final durable attempt state BEFORE releasing `writer_lock`.
     let (final_state, final_outcome, fail_reason) = reconcile_after_child_exit(
         paths,
         store_incarnation_id,
@@ -629,9 +651,12 @@ pub fn run_single_candidate(
         Utc::now(),
     )?;
 
-    let _ = finish_launch_log(paths, &launch_id, &final_outcome, Utc::now());
+    let _ =
+        update_launch_log_by_attempt(paths, &claim.attempt_id, &final_outcome, true, Utc::now());
 
-    // `_writer_lock` drops cleanly here only after the child is completely reaped and DB reconciled.
+    // `writer_lock` and `_handoff_handles` drop cleanly here only after the child is completely reaped and DB reconciled.
+    drop(_handoff_handles);
+    drop(writer_lock);
     Ok(ResumeDispatchOutcome {
         occurrence_id: cand.occurrence_id.clone(),
         delivery_id: cand.delivery_id,
@@ -679,14 +704,57 @@ fn verify_pre_spawn_target(
     None
 }
 
+struct ChildHandoffHandles {
+    #[cfg(unix)]
+    _lifeline_write_fd: Option<std::os::unix::io::OwnedFd>,
+}
+
+#[cfg(unix)]
+fn create_lifeline_pipe()
+-> std::io::Result<(std::os::unix::io::OwnedFd, std::os::unix::io::OwnedFd)> {
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+    // Keep write end strictly in the launcher process (FD_CLOEXEC) so child death or
+    // launcher SIGKILL atomically delivers EOF on the child's read end.
+    let wflags = unsafe { libc::fcntl(fds[1], libc::F_GETFD) };
+    if wflags < 0 || unsafe { libc::fcntl(fds[1], libc::F_SETFD, wflags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // Child inherits the read end (clear FD_CLOEXEC) in non-blocking mode (O_NONBLOCK) so it
+    // can synchronously probe whether the launcher was still alive after acquiring its own lock.
+    let rfd_flags = unsafe { libc::fcntl(fds[0], libc::F_GETFD) };
+    if rfd_flags < 0
+        || unsafe { libc::fcntl(fds[0], libc::F_SETFD, rfd_flags & !libc::FD_CLOEXEC) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rfl_flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+    if rfl_flags < 0
+        || unsafe { libc::fcntl(fds[0], libc::F_SETFL, rfl_flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    Ok((read_fd, write_fd))
+}
+
 fn spawn_supervised_child(
     paths: &ProfilePaths,
     launcher: &ResumeLauncherConfig,
+    writer_lock: &WriterLockGuard,
     workspace_path: &str,
     session_path: &str,
     session_id: &str,
     handoff_token: &str,
-) -> std::io::Result<Child> {
+) -> std::io::Result<(Child, ChildHandoffHandles)> {
     let resolved_args: Vec<String> = launcher
         .args
         .iter()
@@ -702,6 +770,16 @@ fn spawn_supervised_child(
     for var in AMBIENT_CALLER_ENV_VARS {
         cmd.env_remove(var);
     }
+    for var in [
+        "AGENT_WAKE_RESUME_HANDOFF_TOKEN",
+        "AGENT_WAKE_RESUME_LOCK_HELD",
+        "AGENT_WAKE_RESUME_TARGET_SESSION_ID",
+        "AGENT_WAKE_RESUME_LOCK_FD",
+        "AGENT_WAKE_RESUME_CHILD_LOCK_PATH",
+        "AGENT_WAKE_RESUME_LIFELINE_FD",
+    ] {
+        cmd.env_remove(var);
+    }
     for (k, v) in &launcher.env {
         cmd.env(k, v);
     }
@@ -715,6 +793,35 @@ fn spawn_supervised_child(
     cmd.env("AGENT_WAKE_RESUME_LOCK_HELD", "1");
     cmd.env("AGENT_WAKE_RESUME_TARGET_SESSION_ID", session_id);
 
+    #[cfg(unix)]
+    let (_inherited_flock_fd, _lifeline_read_fd, lifeline_write_fd) = {
+        use std::os::unix::io::AsRawFd;
+
+        if let Some(dup_fd) = writer_lock
+            .dup_inheritable_flock_fd()
+            .map_err(|e| std::io::Error::other(e.message))?
+        {
+            cmd.env("AGENT_WAKE_RESUME_LOCK_FD", dup_fd.as_raw_fd().to_string());
+            (Some(dup_fd), None, None)
+        } else if let Some(child_lock_path) = writer_lock.child_lock_path() {
+            let (read_fd, write_fd) = create_lifeline_pipe()?;
+            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", child_lock_path);
+            cmd.env(
+                "AGENT_WAKE_RESUME_LIFELINE_FD",
+                read_fd.as_raw_fd().to_string(),
+            );
+            (None, Some(read_fd), Some(write_fd))
+        } else {
+            (None, None, None)
+        }
+    };
+    #[cfg(not(unix))]
+    {
+        if let Some(child_lock_path) = writer_lock.child_lock_path() {
+            cmd.env("AGENT_WAKE_RESUME_CHILD_LOCK_PATH", child_lock_path);
+        }
+    }
+
     match launcher.stdin_mode {
         LauncherStdinMode::KeepOpen => {
             cmd.stdin(Stdio::piped());
@@ -725,7 +832,24 @@ fn spawn_supervised_child(
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
-    cmd.spawn()
+    let child = cmd.spawn()?;
+    // Parent closes its copies of the child-inherited fds immediately after spawn so ONLY the
+    // child holds them, while keeping `lifeline_write_fd` open until supervision completes.
+    #[cfg(unix)]
+    {
+        drop(_inherited_flock_fd);
+        drop(_lifeline_read_fd);
+        Ok((
+            child,
+            ChildHandoffHandles {
+                _lifeline_write_fd: lifeline_write_fd,
+            },
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((child, ChildHandoffHandles {}))
+    }
 }
 
 fn wait_for_child_bounded(child: &mut Child, timeout: StdDuration) -> (Option<i32>, bool) {
@@ -978,50 +1102,59 @@ fn revoke_expired_grant(
     Ok(())
 }
 
-fn record_launch_start(
+fn ensure_launch_log_started(
     paths: &ProfilePaths,
     launcher_id: &str,
     attempt_id: &str,
     occurrence_id: &str,
     sr: &SessionRef,
     now: DateTime<Utc>,
-) -> Result<String> {
+) -> Result<()> {
     let (_shared, mut conn, _meta) = open_existing_latest_rw(paths)?;
     let now = truncate_to_millis(now);
     let now_s = format_utc_rfc3339_ms(now);
     let now_ms = now.timestamp_millis();
-    let launch_id = generate_prefixed_id("rlaunch_")?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "record resume launch start begin"))?;
-    tx.execute(
-        "INSERT INTO resume_launch_log \
-         (launch_id, launcher_id, attempt_id, occurrence_id, harness, host_profile, session_id, \
-          launched_at, launched_at_unix_ms) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            &launch_id,
-            launcher_id,
-            attempt_id,
-            occurrence_id,
-            &sr.harness,
-            &sr.host_profile,
-            &sr.session_id,
-            &now_s,
-            now_ms,
-        ],
-    )
-    .map_err(|e| map_sqlite_err(e, "insert resume_launch_log"))?;
+    let updated = tx
+        .execute(
+            "UPDATE resume_launch_log SET outcome = 'launched' WHERE attempt_id = ?1",
+            params![attempt_id],
+        )
+        .map_err(|e| map_sqlite_err(e, "update reserved resume_launch_log"))?;
+    if updated == 0 {
+        let launch_id = generate_prefixed_id("rlaunch_")?;
+        tx.execute(
+            "INSERT INTO resume_launch_log \
+             (launch_id, launcher_id, attempt_id, occurrence_id, harness, host_profile, session_id, \
+              launched_at, launched_at_unix_ms, outcome) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'launched')",
+            params![
+                &launch_id,
+                launcher_id,
+                attempt_id,
+                occurrence_id,
+                &sr.harness,
+                &sr.host_profile,
+                &sr.session_id,
+                &now_s,
+                now_ms,
+            ],
+        )
+        .map_err(|e| map_sqlite_err(e, "insert resume_launch_log"))?;
+    }
     tx.commit()
         .map_err(|e| map_sqlite_err(e, "record resume launch start commit"))?;
     tighten_db_sidecar_perms(&paths.db_path)?;
-    Ok(launch_id)
+    Ok(())
 }
 
-fn finish_launch_log(
+fn update_launch_log_by_attempt(
     paths: &ProfilePaths,
-    launch_id: &str,
+    attempt_id: &str,
     outcome: &str,
+    mark_finished: bool,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let (_shared, mut conn, _meta) = open_existing_latest_rw(paths)?;
@@ -1029,11 +1162,19 @@ fn finish_launch_log(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| map_sqlite_err(e, "finish resume launch log begin"))?;
-    tx.execute(
-        "UPDATE resume_launch_log SET outcome = ?1, finished_at = ?2 WHERE launch_id = ?3",
-        params![outcome, &now_s, launch_id],
-    )
-    .map_err(|e| map_sqlite_err(e, "update resume_launch_log"))?;
+    if mark_finished {
+        tx.execute(
+            "UPDATE resume_launch_log SET outcome = ?1, finished_at = ?2 WHERE attempt_id = ?3",
+            params![outcome, &now_s, attempt_id],
+        )
+        .map_err(|e| map_sqlite_err(e, "update resume_launch_log"))?;
+    } else {
+        tx.execute(
+            "UPDATE resume_launch_log SET outcome = ?1 WHERE attempt_id = ?2",
+            params![outcome, attempt_id],
+        )
+        .map_err(|e| map_sqlite_err(e, "update resume_launch_log"))?;
+    }
     tx.commit()
         .map_err(|e| map_sqlite_err(e, "finish resume launch log commit"))?;
     tighten_db_sidecar_perms(&paths.db_path)?;

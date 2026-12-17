@@ -33,6 +33,11 @@ import {
   WAKE_NOTICE_TYPE,
 } from "../../packages/pi/guards.ts";
 import { buildChildEnv } from "../../packages/pi/client.ts";
+import {
+  PiSessionChildExclusiveLock,
+  exclusionKeyForSessionFile,
+  writerChildLockPath,
+} from "../../packages/pi/lock.ts";
 import { startMockProvider, type MockProvider } from "./mock-provider.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -2045,3 +2050,160 @@ test("21. Open or multi-view Pi session defers closed-session resume without lau
   assert.equal(afterAllClosed.results[0].outcome, "launched_confirmed");
   assert.equal(provider.requests.length, reqsBefore + 1);
 });
+
+test("22. Pi refuses ordinary prompts and .jsonl writes while exclusive resume child lock is held", async (t) => {
+  const provider = await startMockProvider();
+  t.after(() => provider.close());
+  const sb = makeSandbox(t);
+  setAgentWakeEnv(t, sb.stateDir);
+
+  const fileA = await createSavedSessionFile(sb, provider, "Initial saved turn");
+  const smSeed = SessionManager.open(fileA, sb.sessionDir);
+  const sessionId = smSeed.getSessionId();
+  const exclusionKey = exclusionKeyForSessionFile(fileA, sessionId);
+  const childLockPath = writerChildLockPath(sb.stateDir, exclusionKey);
+
+  // Hold the child-owned EXCLUSIVE lock (simulating an active resume child whose launcher may even have exited).
+  const childLock = PiSessionChildExclusiveLock.tryAcquire(childLockPath);
+  assert.equal(childLock.acquired, true, childLock.reason);
+  t.after(() => childLock.lock?.release());
+
+  const contentBefore = readFileSync(fileA, "utf8");
+  const reqsBefore = provider.requests.length;
+
+  // Opening a managed TUI view while the exclusive lock is held must fail closed: no consumer entry
+  // written to .jsonl, and ordinary prompts must be refused without hitting the provider or mutating .jsonl.
+  const smLocked = SessionManager.open(fileA, sb.sessionDir);
+  const lockedView = await openPackedPiSession({ sb, sessionManager: smLocked });
+  assert.ok(
+    lockedView.ui.notifications.some((n) => n.level === "error" && n.msg.includes("exclusive writer lock")),
+    `expected error notification on locked bind, got: ${JSON.stringify(lockedView.ui.notifications)}`,
+  );
+  assert.equal(readFileSync(fileA, "utf8"), contentBefore, "bind must not write to .jsonl while locked");
+
+  await lockedView.session.prompt("This prompt must be blocked while resume lock is held");
+  assert.equal(provider.requests.length, reqsBefore, "blocked prompt must not hit provider");
+  assert.equal(readFileSync(fileA, "utf8"), contentBefore, "blocked prompt must not mutate .jsonl");
+
+  await lockedView.dispose();
+  childLock.lock?.release();
+
+  // Once the exclusive child lock is released, reopening the session works normally again.
+  const smUnlocked = SessionManager.open(fileA, sb.sessionDir);
+  const unlockedView = await openPackedPiSession({ sb, sessionManager: smUnlocked });
+  await unlockedView.session.prompt("Unlocked prompt succeeds");
+  assert.equal(provider.requests.length, reqsBefore + 1);
+  await unlockedView.dispose();
+});
+
+test("23. Resumed Pi handoff renews attachment lease throughout turns longer than leaseTtlSeconds", async (t) => {
+  const provider = await startMockProvider({ delayMs: 2_600 });
+  t.after(() => provider.close());
+  const sb = makeSandbox(t);
+  setAgentWakeEnv(t, sb.stateDir);
+
+  // Create initial session quickly before enabling slow delay for the resumed wake turn.
+  provider.setDelay(0);
+  const fileA = await createSavedSessionFile(sb, provider, "Seed turn for long resume");
+  const smA = SessionManager.open(fileA, sb.sessionDir);
+  const sessionId = smA.getSessionId();
+  const consumerA = consumerIdForSession(sessionId);
+
+  const inst = await openPackedPiSession({ sb, sessionManager: smA });
+  await eventually(() => hasAttachedSession(sb.stateDir, consumerA));
+  await inst.session.prompt("/agent-wake schedule --resume 0s Slow resumed wake turn");
+  await eventually(() => {
+    const list = runAgentWakeJson(sb.stateDir, ["resume", "list"]) as {
+      registrations?: Array<{ session_ref?: { session_id?: string } }>;
+    };
+    return (list.registrations ?? []).some((r) => r.session_ref?.session_id === sessionId);
+  });
+  await inst.dispose();
+
+  // Configure launcher with a 2-second lease TTL so a 2.6-second resumed turn would expire
+  // unless the handoff attachment heartbeat loop renews the lease mid-turn.
+  runAgentWakeJson(sb.stateDir, [
+    "config",
+    "set-resume-launcher",
+    "pi-slow-turn",
+    "--harness",
+    "pi",
+    "--executable",
+    process.execPath,
+    "--arg",
+    piBin,
+    "--arg",
+    "--agent-dir",
+    "--arg",
+    sb.agentDir,
+    "--arg",
+    "--session",
+    "--arg",
+    "{session_path}",
+    "--arg",
+    "--provider",
+    "--arg",
+    "mock",
+    "--arg",
+    "--model",
+    "--arg",
+    "mock-model",
+    "--arg",
+    "--mode",
+    "--arg",
+    "rpc",
+    "--arg",
+    "--no-extensions",
+    "--arg",
+    "-e",
+    "--arg",
+    installedPackageDir,
+    "--arg",
+    "--no-skills",
+    "--arg",
+    "--no-mcp",
+    "--arg",
+    "--no-themes",
+    "--arg",
+    "--no-context-files",
+    "--arg",
+    "--offline",
+    "--exclusion-mechanism",
+    "sqlite_delete_shared_exclusive",
+    "--stdin-mode",
+    "keep_open",
+    "--timeout-seconds",
+    "30",
+    "--env",
+    `AGENT_WAKE_BIN=${agentWakeBin}`,
+    "--env",
+    `PI_CODING_AGENT_DIR=${sb.agentDir}`,
+    "--env",
+    "PI_OFFLINE=1",
+    "--env",
+    "AGENT_WAKE_PI_LEASE_TTL_SECONDS=2",
+  ]);
+
+  runAgentWakeJson(sb.stateDir, ["scheduler", "tick"]);
+  provider.setDelay(2_600);
+
+  // Start resume run and run a scheduler tick after 2.1s (past initial 2s TTL) while turn is still streaming.
+  const runPromise = runAgentWakeJsonAsync(sb.stateDir, ["resume", "run"]) as Promise<{
+    results: Array<{ outcome: string }>;
+  }>;
+  await sleep(2_100);
+  runAgentWakeJson(sb.stateDir, ["scheduler", "tick"]);
+
+  const runResult = await runPromise;
+  assert.equal(runResult.results.length, 1);
+  assert.equal(runResult.results[0].outcome, "launched_confirmed", JSON.stringify(runResult));
+
+  const diag = runAgentWakeJson(sb.stateDir, ["wake", "diagnostics", "--consumer", consumerA]) as {
+    sessions?: Array<{ last_confirmation?: { turn_outcome?: string } }>;
+  };
+  assert.ok(
+    (diag.sessions ?? []).some((s) => s.last_confirmation?.turn_outcome === "completed"),
+    `expected turn_outcome 'completed' after lease renewal, got: ${JSON.stringify(diag)}`,
+  );
+});
+

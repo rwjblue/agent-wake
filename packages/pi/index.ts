@@ -16,6 +16,7 @@ import {
 } from "./client.ts";
 import {
   EXCLUSION_MECHANISM_SQLITE,
+  PiSessionChildExclusiveLock,
   PiSessionSharedLock,
   canonicalSessionPath,
   exclusionKeyForSessionFile,
@@ -77,11 +78,13 @@ interface Binding {
   consumerId: string;
   exclusionKey: string;
   liveLock?: PiSessionSharedLock;
+  childExclusiveLock?: PiSessionChildExclusiveLock;
   liveLockFailed: boolean;
   liveLockReason?: string;
   resumeRegistered: boolean;
   handoffMode: boolean;
   handoffPromise?: Promise<void>;
+  handoffHeartbeatTimer?: ReturnType<typeof setInterval>;
   ctx: ExtensionContext;
   abort: AbortController;
   disposed: boolean;
@@ -256,7 +259,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
       return;
     }
     if (b.liveLockFailed) {
-      b.ctx.ui.setStatus(EXTENSION_KEY, "wake: locked (resume active)");
+      b.ctx.ui.setStatus(EXTENSION_KEY, "wake: locked (read-only; reopen)");
       return;
     }
     if (b.interruptedAttemptId) {
@@ -342,6 +345,8 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     promptPreflight = undefined;
     clearTimeout(b.tickTimer);
     b.tickTimer = undefined;
+    clearInterval(b.handoffHeartbeatTimer);
+    b.handoffHeartbeatTimer = undefined;
     clearTimeout(b.confirmWatchdogTimer);
     b.confirmWatchdogTimer = undefined;
     clearIdleReservation(b, true);
@@ -466,6 +471,10 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         .catch(() => undefined);
     }
     releaseSharedLock(b);
+    if (b.childExclusiveLock) {
+      b.childExclusiveLock.release();
+      b.childExclusiveLock = undefined;
+    }
   }
 
   function ensureConsumerEntryPersisted(b: Binding) {
@@ -594,8 +603,22 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     b: Binding,
     handoffToken: string,
     expectedSessionId?: string,
+    childLockPath?: string,
+    lifelineFd?: number,
   ): Promise<void> {
     try {
+      if (childLockPath) {
+        const lockRes = PiSessionChildExclusiveLock.tryAcquire(childLockPath, lifelineFd);
+        if (!lockRes.acquired || !lockRes.lock) {
+          process.stderr.write(
+            `agent-wake resume handoff refused: failed to take child writer lock (${lockRes.reason ?? "locked"}).\n`,
+          );
+          await detach("resume_child_lock_failed");
+          b.ctx.shutdown();
+          return;
+        }
+        b.childExclusiveLock = lockRes.lock;
+      }
       if (expectedSessionId && expectedSessionId !== b.sessionId) {
         process.stderr.write(
           `agent-wake resume handoff refused: opened session '${b.sessionId}' does not match target '${expectedSessionId}'.\n`,
@@ -641,6 +664,20 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         b.wakeBaselineId = baseline.wake_baseline_id;
         b.unreadCount = baseline.unread_count;
       }
+
+      // Renew the handoff attachment lease periodically throughout long resumed turns so the
+      // scheduler sweep does not expire ownership before confirmation or wake.turn_settled.
+      let hbInFlight = false;
+      b.handoffHeartbeatTimer = setInterval(() => {
+        if (!isLive(b) || !b.attachmentId || hbInFlight) return;
+        hbInFlight = true;
+        void sendHeartbeat(b, false)
+          .catch(() => undefined)
+          .finally(() => {
+            hbInFlight = false;
+          });
+      }, heartbeatIntervalMs);
+      b.handoffHeartbeatTimer.unref?.();
 
       const handoff = resp.handoff_attempt;
       if (!handoff || !handoff.attempt_id || !handoff.wake_nonce || !handoff.notice_text) {
@@ -784,10 +821,10 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         attachment_id: b.attachmentId,
         binding_revision: b.bindingRevision,
         owner_epoch: b.ownerEpoch,
-        request_ownership: forceOwnershipRequest || b.sessionLease === "standby",
+        request_ownership: !b.handoffMode && (forceOwnershipRequest || b.sessionLease === "standby"),
         local_readiness: check.readiness,
         guard_reason: check.ready ? undefined : check.reason,
-        surface_visibility: "active_view",
+        surface_visibility: b.handoffMode ? "headless_owned" : "active_view",
         lease_ttl_seconds: leaseTtlSeconds,
       },
       b.abort.signal,
@@ -1283,14 +1320,21 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     const rawHandoffToken = process.env.AGENT_WAKE_RESUME_HANDOFF_TOKEN?.trim();
     const expectedTargetSessionId = process.env.AGENT_WAKE_RESUME_TARGET_SESSION_ID?.trim();
     const lockHeldByLauncher = process.env.AGENT_WAKE_RESUME_LOCK_HELD?.trim() === "1";
+    const childLockPath = process.env.AGENT_WAKE_RESUME_CHILD_LOCK_PATH?.trim();
+    const rawLifelineFd = process.env.AGENT_WAKE_RESUME_LIFELINE_FD?.trim();
+    const parsedLifelineFd =
+      rawLifelineFd && /^\d+$/.test(rawLifelineFd) ? Number.parseInt(rawLifelineFd, 10) : undefined;
     const handoffMode = Boolean(rawHandoffToken && lockHeldByLauncher);
     if (handoffMode) {
-      // Clear single-use handoff token from process.env immediately so child tools/subshells cannot read it.
+      // Clear single-use handoff token and lock env vars immediately so child tools/subshells cannot read them.
       delete process.env.AGENT_WAKE_RESUME_HANDOFF_TOKEN;
       delete process.env.AGENT_WAKE_RESUME_ATTEMPT_ID;
       delete process.env.AGENT_WAKE_RESUME_TARGET_SESSION_ID;
       delete process.env.AGENT_WAKE_RESUME_EXCLUSION_KEY;
       delete process.env.AGENT_WAKE_RESUME_LOCK_HELD;
+      delete process.env.AGENT_WAKE_RESUME_LOCK_FD;
+      delete process.env.AGENT_WAKE_RESUME_CHILD_LOCK_PATH;
+      delete process.env.AGENT_WAKE_RESUME_LIFELINE_FD;
     }
 
     const sameChatWakeEnabled = !handoffMode && ctx.mode === "tui";
@@ -1336,13 +1380,22 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     current = b;
     if (!handoffMode) {
       acquireOrReuseSharedLock(b);
-      ensureConsumerEntryPersisted(b);
-      if (b.liveLockFailed && ctx.mode === "tui") {
-        ctx.ui.notify(
-          "Agent Wake: another exclusive resume launcher currently holds this session's writer lock; automatic wakes are paused until it finishes.",
-          "warning",
-        );
+      if (b.liveLockFailed) {
+        updateStatus(b);
+        if (ctx.mode === "tui") {
+          ctx.ui.notify(
+            "Agent Wake: an active closed-session resume run holds the exclusive writer lock for this chat. Prompts and session writes are blocked; wait for it to finish and reopen or /reload.",
+            "error",
+          );
+        } else {
+          process.stderr.write(
+            `agent-wake: refusing writable Pi session '${b.sessionId}' because an exclusive resume writer lock is held (${b.liveLockReason ?? "session_locked_exclusive"}).\n`,
+          );
+          ctx.shutdown();
+        }
+        return;
       }
+      ensureConsumerEntryPersisted(b);
       updateStatus(b);
       if (sameChatWakeEnabled && !requiresReopen) {
         void runRefresh(b);
@@ -1350,7 +1403,13 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         void ensureResumeRegistered(b);
       }
     } else if (rawHandoffToken) {
-      b.handoffPromise = runResumeHandoff(b, rawHandoffToken, expectedTargetSessionId);
+      b.handoffPromise = runResumeHandoff(
+        b,
+        rawHandoffToken,
+        expectedTargetSessionId,
+        childLockPath,
+        parsedLifelineFd,
+      );
     }
   }
 
@@ -1376,6 +1435,13 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
         ok: false,
         message:
           "This Pi session was destructively rebound (`requires_reopen: true`). Close and reopen this chat before using Agent Wake tools or automatic wakes.",
+      };
+    }
+    if (b.liveLockFailed) {
+      return {
+        ok: false,
+        message:
+          "This Pi session is currently locked by an active Agent Wake closed-session resume run. Wait for it to finish and reopen or /reload before using this chat.",
       };
     }
     return {
@@ -1463,6 +1529,15 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
   pi.on("input", (event, ctx) => {
     const b = current;
     if (!b || b.requiresReopen || b.ctx.sessionManager !== ctx.sessionManager) return;
+    if (b.liveLockFailed) {
+      if (ctx.mode === "tui") {
+        ctx.ui.notify(
+          "Agent Wake: session is locked by an active closed-session resume run. Wait for it to finish and reopen or /reload before sending prompts.",
+          "error",
+        );
+      }
+      return { action: "handled" as const };
+    }
     // Only interactive human keyboard input may clear Stop; synthetic extension messages must not.
     b.pendingHumanInput = event.source === "interactive";
     const idle = ctx.isIdle();
@@ -1598,6 +1673,10 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     const b = current;
     if (!b || b.ctx.sessionManager !== ctx.sessionManager) return;
+    if (b.liveLockFailed) {
+      ctx.abort();
+      return;
+    }
     if (event.messageType === "user") {
       if (promptPreflight?.kind === "prompt") {
         const { earlyQueue: queue, idleExtension, idleText } = promptPreflight;

@@ -7,16 +7,18 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use agent_wake::config::{CallerContext, ProfileConfig, ResumeLauncherConfig};
+use agent_wake::error::ErrorCode;
 use agent_wake::model::{
     AttachMode, AttemptState, Capabilities, ClearStopSource, ExclusionMechanism, ExpireSpec,
     LauncherStdinMode, LocalReadiness, LockHandoffMode, ObservedEvidence, Policy,
-    ResumeRegisterRequest, ResumeUnregisterRequest, ScheduleSpec, ScheduleTimerInput,
-    SessionAttachRequest, SessionRef, SurfaceVisibility, TimerPayloadInput,
+    ResumeClaimRequest, ResumeRegisterRequest, ResumeUnregisterRequest, ScheduleSpec,
+    ScheduleTimerInput, SessionAttachRequest, SessionRef, SurfaceVisibility, TimerPayloadInput,
+    WriterExclusionInfo,
 };
 use agent_wake::paths::ProfilePaths;
 use agent_wake::resume::{
-    ResumeRunOptions, resume_pending, resume_register, resume_unregister, run_pending_resumes,
-    try_acquire_shared_writer_lock,
+    ResumeRunOptions, resume_claim, resume_pending, resume_register, resume_unregister,
+    run_pending_resumes, try_acquire_exclusive_writer_lock, try_acquire_shared_writer_lock,
 };
 use agent_wake::scheduler::{RunOptions, run_foreground, tick_due_timers};
 use agent_wake::store;
@@ -1026,4 +1028,398 @@ fn cli_resume_commands_and_config_set_resume_launcher_round_trip() {
             .count(),
         1
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_exclusion_survives_launcher_sigkill_for_flock_and_sqlite_child_lock() {
+    use rusqlite::Connection;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let session_file = dir.path().join("sess-flock.jsonl");
+    fs::write(&session_file, "{}\n").unwrap();
+
+    let ready_flag = dir.path().join("child-ready");
+    let release_flag = dir.path().join("child-release");
+    let child_script = dir.path().join("hold-flock-child.sh");
+    write_executable_script(
+        &child_script,
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.05; done\n",
+            ready_flag.display(),
+            release_flag.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::default();
+    cfg.resume_launchers.insert(
+        "flock-launcher".to_string(),
+        ResumeLauncherConfig {
+            enabled: true,
+            harness: "flock-harness".to_string(),
+            host_profile: None,
+            executable: child_script.to_str().unwrap().to_string(),
+            args: vec!["{session_path}".to_string()],
+            env: BTreeMap::new(),
+            exclusion_mechanism: ExclusionMechanism::FlockContinuous,
+            handoff_mode: LockHandoffMode::InheritedLockFd,
+            stdin_mode: LauncherStdinMode::Null,
+            timeout_seconds: 30,
+            max_launches_per_hour: 10,
+        },
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let sr = SessionRef {
+        harness: "flock-harness".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-flock".to_string(),
+    };
+    let excl_key = "flock-harness:sess-flock";
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr.clone(),
+            consumer_id: "flock:sess".to_string(),
+            workspace_path: work_dir.to_str().unwrap().to_string(),
+            session_path: session_file.to_str().unwrap().to_string(),
+            exclusion_key: excl_key.to_string(),
+            exclusion_mechanism: ExclusionMechanism::FlockContinuous,
+            launcher_id: Some("flock-launcher".to_string()),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+
+    schedule_due_resume_timer(&paths, &op, &sr, "flock:sess", "req-flock-kill", 600, now);
+
+    // Launch `agent-wake resume run` as a separate subprocess, wait until child starts, then
+    // SIGKILL the launcher process while the child is still running.
+    let mut launcher_proc = Command::new(env!("CARGO_BIN_EXE_agent-wake"))
+        .args([
+            "--state-dir",
+            dir.path().to_str().unwrap(),
+            "resume",
+            "run",
+            "--json",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !ready_flag.exists() {
+        assert!(
+            Instant::now() < wait_deadline,
+            "child did not signal ready before deadline"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    launcher_proc.kill().unwrap();
+    let _ = launcher_proc.wait();
+
+    // Even after the launcher was SIGKILLed, the surviving child still holds the inherited kernel
+    // flock LOCK_EX open file description, blocking both SHARED views and competing EXCLUSIVE runs.
+    assert!(
+        try_acquire_shared_writer_lock(&paths, excl_key, ExclusionMechanism::FlockContinuous)
+            .unwrap()
+            .is_none(),
+        "SHARED lock must fail while surviving child holds inherited flock"
+    );
+    assert!(
+        try_acquire_exclusive_writer_lock(&paths, excl_key, ExclusionMechanism::FlockContinuous)
+            .unwrap()
+            .is_none(),
+        "EXCLUSIVE lock must fail while surviving child holds inherited flock"
+    );
+
+    // Let the surviving child exit cleanly -> kernel automatically releases flock.
+    fs::write(&release_flag, "go").unwrap();
+    let release_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(_g) =
+            try_acquire_shared_writer_lock(&paths, excl_key, ExclusionMechanism::FlockContinuous)
+                .unwrap()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < release_deadline,
+            "flock was not released after surviving child exited"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Part 2: SQLite companion child lock also keeps exclusion alive if launcher drops primary lock.
+    let sql_key = "sqlite-harness:sess-child-lock";
+    let primary_guard = try_acquire_exclusive_writer_lock(
+        &paths,
+        sql_key,
+        ExclusionMechanism::SqliteDeleteSharedExclusive,
+    )
+    .unwrap()
+    .expect("launcher acquires primary EXCLUSIVE");
+    let child_lock_path = primary_guard
+        .child_lock_path()
+        .expect("sqlite guard exposes companion child lock path")
+        .to_path_buf();
+
+    // Child acquires EXCLUSIVE on companion child lock while parent still holds primary.
+    let child_conn = Connection::open(&child_lock_path).unwrap();
+    child_conn
+        .execute_batch("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    // Launcher dies / drops primary lock while child is still writing.
+    drop(primary_guard);
+
+    assert!(
+        try_acquire_shared_writer_lock(
+            &paths,
+            sql_key,
+            ExclusionMechanism::SqliteDeleteSharedExclusive
+        )
+        .unwrap()
+        .is_none(),
+        "SHARED view must be blocked while surviving child holds companion child lock"
+    );
+    assert!(
+        try_acquire_exclusive_writer_lock(
+            &paths,
+            sql_key,
+            ExclusionMechanism::SqliteDeleteSharedExclusive
+        )
+        .unwrap()
+        .is_none(),
+        "Second launcher must be blocked while surviving child holds companion child lock"
+    );
+
+    // Once child exits and releases companion child lock, SHARED and EXCLUSIVE succeed again.
+    child_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(child_conn);
+    assert!(
+        try_acquire_shared_writer_lock(
+            &paths,
+            sql_key,
+            ExclusionMechanism::SqliteDeleteSharedExclusive
+        )
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[test]
+fn concurrent_resume_claims_enforce_max_launches_per_hour_atomically() {
+    use std::sync::{Arc, Barrier};
+
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    let init = store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+    let dummy_exec = dir.path().join("noop.sh");
+    write_executable_script(&dummy_exec, "#!/bin/sh\nexit 0\n");
+
+    let mut cfg = ProfileConfig::default();
+    cfg.resume_launchers.insert(
+        "burst-limited".to_string(),
+        ResumeLauncherConfig {
+            enabled: true,
+            harness: "burst".to_string(),
+            host_profile: None,
+            executable: dummy_exec.to_str().unwrap().to_string(),
+            args: vec!["{session_path}".to_string()],
+            env: BTreeMap::new(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+            stdin_mode: LauncherStdinMode::Null,
+            timeout_seconds: 30,
+            max_launches_per_hour: 1,
+        },
+    );
+    cfg.save_private(&paths).unwrap();
+
+    for i in 0..3 {
+        let sid = format!("burst-sess-{}", i);
+        let cid = format!("burst:{}", i);
+        let sfile = dir.path().join(format!("burst-{}.jsonl", i));
+        fs::write(&sfile, "{}\n").unwrap();
+        let sr = SessionRef {
+            harness: "burst".to_string(),
+            host_profile: "default".to_string(),
+            session_id: sid.clone(),
+        };
+        resume_register(
+            &paths,
+            &op,
+            &ResumeRegisterRequest {
+                session_ref: sr.clone(),
+                consumer_id: cid.clone(),
+                workspace_path: work_dir.to_str().unwrap().to_string(),
+                session_path: sfile.to_str().unwrap().to_string(),
+                exclusion_key: format!("burst:key:{}", i),
+                exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                launcher_id: Some("burst-limited".to_string()),
+                archived: false,
+            },
+            now,
+        )
+        .unwrap();
+        schedule_due_resume_timer(
+            &paths,
+            &op,
+            &sr,
+            &cid,
+            &format!("req-burst-{}", i),
+            600,
+            now,
+        );
+    }
+    let pending = resume_pending(&paths, &op, now).unwrap();
+    assert_eq!(pending.candidates.len(), 3);
+    let targets: Vec<_> = pending
+        .candidates
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            (
+                c.session_ref,
+                c.occurrence_id,
+                c.resume_grant_id,
+                format!("burst:key:{}", i),
+            )
+        })
+        .collect();
+
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for (idx, (sr, occ_id, grant_id, excl_key)) in targets.into_iter().enumerate() {
+        let b = Arc::clone(&barrier);
+        let p = paths.clone();
+        let inc = init.store_incarnation_id.clone();
+        handles.push(std::thread::spawn(move || {
+            let caller = CallerContext::local_operator(None).unwrap();
+            b.wait();
+            resume_claim(
+                &p,
+                &caller,
+                &ResumeClaimRequest {
+                    expected_store_incarnation_id: inc,
+                    launcher_id: format!("lnch_burst_{}", idx),
+                    occurrence_id: occ_id,
+                    resume_grant_id: grant_id,
+                    session_ref: sr,
+                    writer_exclusion: Some(WriterExclusionInfo {
+                        exclusion_key: excl_key,
+                        mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                        held_by_launcher: true,
+                        handoff_mode: LockHandoffMode::LauncherHeldExclusive,
+                    }),
+                    handoff_ttl_seconds: Some(60),
+                },
+                Utc::now(),
+            )
+        }));
+    }
+
+    let mut admitted = 0;
+    let mut rate_limited = 0;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => admitted += 1,
+            Err(err) if err.code == ErrorCode::ServiceUnavailable => rate_limited += 1,
+            Err(other) => panic!("unexpected error in burst claim: {:?}", other),
+        }
+    }
+    assert_eq!(
+        admitted, 1,
+        "exactly 1 concurrent claim may pass max_launches_per_hour = 1"
+    );
+    assert_eq!(
+        rate_limited, 2,
+        "remaining 2 concurrent claims must be rate limited"
+    );
+}
+
+#[test]
+fn resume_pending_enforces_bound_adapter_consumer_and_session_scope() {
+    let dir = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(dir.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let work_dir = dir.path().join("workspace");
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let sr_a = SessionRef {
+        harness: "scoped".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-a".to_string(),
+    };
+    let sr_b = SessionRef {
+        harness: "scoped".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-b".to_string(),
+    };
+
+    for (sr, cid, req_id) in [(&sr_a, "scoped:a", "req-a"), (&sr_b, "scoped:b", "req-b")] {
+        let sfile = dir.path().join(format!("{}.jsonl", sr.session_id));
+        fs::write(&sfile, "{}\n").unwrap();
+        resume_register(
+            &paths,
+            &op,
+            &ResumeRegisterRequest {
+                session_ref: sr.clone(),
+                consumer_id: cid.to_string(),
+                workspace_path: work_dir.to_str().unwrap().to_string(),
+                session_path: sfile.to_str().unwrap().to_string(),
+                exclusion_key: format!("scoped:{}", sr.session_id),
+                exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+                launcher_id: None,
+                archived: false,
+            },
+            now,
+        )
+        .unwrap();
+        schedule_due_resume_timer(&paths, &op, sr, cid, req_id, 600, now);
+    }
+
+    // Consumer-scoped BoundAdapter only sees scoped:a.
+    let consumer_adapter = CallerContext::BoundAdapter {
+        harness: "scoped".to_string(),
+        allowed_consumers: Some(vec!["scoped:a".to_string()]),
+        session_ref: None,
+    };
+    let pending_a = resume_pending(&paths, &consumer_adapter, now).unwrap();
+    assert_eq!(pending_a.candidates.len(), 1);
+    assert_eq!(pending_a.candidates[0].consumer_id, "scoped:a");
+    assert_eq!(pending_a.candidates[0].session_ref, sr_a);
+
+    // Session-scoped BoundAdapter only sees sess-b.
+    let session_adapter = CallerContext::BoundAdapter {
+        harness: "scoped".to_string(),
+        allowed_consumers: None,
+        session_ref: Some(sr_b.clone()),
+    };
+    let pending_b = resume_pending(&paths, &session_adapter, now).unwrap();
+    assert_eq!(pending_b.candidates.len(), 1);
+    assert_eq!(pending_b.candidates[0].consumer_id, "scoped:b");
+    assert_eq!(pending_b.candidates[0].session_ref, sr_b);
 }

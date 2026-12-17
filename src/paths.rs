@@ -106,6 +106,22 @@ impl ProfilePaths {
             .join(format!("writer-{}.{}", hex, ext))
     }
 
+    /// Deterministic private companion lock path held exclusively by a spawned resume child so
+    /// writer exclusion survives unexpected launcher death without any gap.
+    pub fn writer_child_lock_path(&self, exclusion_key: &str, ext: &str) -> PathBuf {
+        let mut hasher = Sha256::new();
+        hasher.update(exclusion_key.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        self.state_root
+            .join("locks")
+            .join(format!("writer-{}.child.{}", hex, ext))
+    }
+
     /// Acquires a non-blocking shared lock on `migrate.lock` if the lock file already exists,
     /// without creating any file. Readers hold the returned guard across the entire read so
     /// concurrent `restore_store` / migrations cannot replace the database or unlink its WAL
