@@ -62,7 +62,30 @@ All agent-callable tools invoke `agent-wake` with `BoundAgent` scoping (`--as-bo
 
 ## Closed-Session Resume Setup
 
-To allow `/agent-wake schedule --resume ...` reminders to reopen a closed Pi chat automatically:
+To allow `/agent-wake schedule --resume ...` reminders to reopen a closed Pi chat automatically, choose either **detached interactive** mode (pops open a live terminal tab and keeps it open) or **supervised headless** mode (runs one background RPC turn and exits). Opening a saved Pi chat automatically captures your terminal surface context (`rex`, `tmux`, `zellij`, or `ghostty`) during `resume.register`.
+
+### Option A: Detached interactive tab (recommended for everyday terminal work)
+
+```bash
+PI_BIN="$(command -v pi)"
+EXT_PATH="/abs/path/to/installed/@rwjblue/pi-agent-wake"
+
+# Replace --surface rex with tmux, zellij, ghostty, or custom (+ --surface-executable)
+agent-wake config set-resume-launcher pi-interactive \
+  --harness pi \
+  --mode detached \
+  --surface rex \
+  --attach-timeout-seconds 60 \
+  --executable "$PI_BIN" \
+  --arg --session \
+  --arg '{session_path}' \
+  --arg -e \
+  --arg "$EXT_PATH"
+```
+
+When a due `resume_if_closed` reminder fires while the chat is closed, Agent Wake opens a new tab running that command, waits for Pi to attach via its normal live handshake, delivers only that reminder once, and leaves the tab open for you.
+
+### Option B: Supervised headless RPC (single turn, no terminal tab)
 
 1. **Configure a local Pi resume launcher** (note `--stdin-mode keep_open` is required because `pi --mode rpc` exits on stdin EOF before the wake turn confirms):
 

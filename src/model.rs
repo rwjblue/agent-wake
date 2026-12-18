@@ -7,7 +7,7 @@ use std::str::FromStr;
 use crate::error::{ApiError, ErrorCode};
 
 pub const PROTOCOL_VERSION: u64 = 1;
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 pub const MIN_READABLE_SCHEMA_VERSION: i32 = 1;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991; // 2^53 - 1
 pub const MIN_DEDUPE_RETENTION_DAYS: i64 = 30;
@@ -32,11 +32,16 @@ pub const MAX_ATTACH_CONSUMERS: usize = 64;
 pub const DEFAULT_DIAGNOSTICS_LIMIT: usize = 50;
 pub const MAX_DIAGNOSTICS_LIMIT: usize = 200;
 pub const DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 120;
+pub const DEFAULT_DETACHED_SURFACE_SPAWN_TIMEOUT_SECONDS: u64 = 15;
 pub const MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 5;
 pub const MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS: u64 = 3600;
+pub const DEFAULT_RESUME_ATTACH_TIMEOUT_SECONDS: u64 = 60;
+pub const MIN_RESUME_ATTACH_TIMEOUT_SECONDS: u64 = 1;
+pub const MAX_RESUME_ATTACH_TIMEOUT_SECONDS: u64 = 900;
 pub const DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR: u32 = 20;
 pub const MAX_RESUME_LAUNCHES_PER_HOUR: u32 = 1000;
 pub const DEFAULT_RESUME_HANDOFF_TTL_SECONDS: u64 = 60;
+pub const MAX_SURFACE_CONTEXT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1203,6 +1208,8 @@ pub struct SessionAttachResponse {
     pub handoff_attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff_attempt: Option<HandoffAttemptInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_resume_delivery_ids: Option<Vec<u64>>,
     pub baselines: BTreeMap<String, ConsumerBaseline>,
 }
 
@@ -1556,6 +1563,31 @@ pub struct SessionDiagnostic {
     pub interrupted_attempts: Vec<AttemptSummaryDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_confirmation: Option<LastConfirmationDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_launch: Option<DetachedLaunchDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedLaunchDiagnostic {
+    pub launch_id: String,
+    pub launcher_id: String,
+    pub occurrence_id: String,
+    pub delivery_id: u64,
+    pub surface_kind: String,
+    pub state: String,
+    pub attach_deadline_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attached_attachment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_exit_code: Option<i32>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1745,6 +1777,96 @@ impl FromStr for LauncherStdinMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeLaunchMode {
+    #[default]
+    Supervised,
+    Detached,
+}
+
+impl ResumeLaunchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::Detached => "detached",
+        }
+    }
+}
+
+impl fmt::Display for ResumeLaunchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ResumeLaunchMode {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "supervised" => Ok(Self::Supervised),
+            "detached" => Ok(Self::Detached),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid resume launch mode '{}'; expected supervised or detached.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalSurfaceKind {
+    Rex,
+    Tmux,
+    Zellij,
+    Ghostty,
+    Custom,
+}
+
+impl TerminalSurfaceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rex => "rex",
+            Self::Tmux => "tmux",
+            Self::Zellij => "zellij",
+            Self::Ghostty => "ghostty",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl fmt::Display for TerminalSurfaceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TerminalSurfaceKind {
+    type Err = ApiError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "rex" => Ok(Self::Rex),
+            "tmux" => Ok(Self::Tmux),
+            "zellij" => Ok(Self::Zellij),
+            "ghostty" => Ok(Self::Ghostty),
+            "custom" => Ok(Self::Custom),
+            _ => Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                format!(
+                    "Invalid terminal surface '{}'; expected rex, tmux, zellij, ghostty, or custom.",
+                    crate::validate::sanitize_for_display(s)
+                ),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriterExclusionInfo {
     pub exclusion_key: String,
@@ -1763,6 +1885,10 @@ pub struct SessionRegistrationRecord {
     pub exclusion_mechanism: ExclusionMechanism,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_context: Option<Map<String, Value>>,
     pub archived: bool,
     pub created_at: String,
     pub updated_at: String,
@@ -1773,11 +1899,16 @@ pub struct ResumeRegisterRequest {
     pub session_ref: SessionRef,
     pub consumer_id: String,
     pub workspace_path: String,
+    #[serde(default)]
     pub session_path: String,
     pub exclusion_key: String,
     pub exclusion_mechanism: ExclusionMechanism,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_context: Option<Map<String, Value>>,
     #[serde(default)]
     pub archived: bool,
 }
@@ -1846,6 +1977,10 @@ pub struct ResolvedResumeTarget {
     pub exclusion_mechanism: ExclusionMechanism,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_context: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1878,6 +2013,10 @@ pub struct PendingResumeCandidate {
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_launcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_mode: Option<ResumeLaunchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_kind: Option<TerminalSurfaceKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1902,6 +2041,14 @@ pub struct ResumeDispatchOutcome {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_mode: Option<ResumeLaunchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_kind: Option<TerminalSurfaceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_deadline_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

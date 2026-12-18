@@ -7,10 +7,10 @@ use crate::config::CallerContext;
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{
     AttachmentDiagnostic, AttemptState, AttemptSummaryDiagnostic, DEFAULT_DIAGNOSTICS_LIMIT,
-    DaemonPhase, LastConfirmationDiagnostic, LocalReadiness, MAX_DIAGNOSTICS_LIMIT,
-    ObservedEvidence, PROTOCOL_VERSION, PendingWorkDiagnostic, SessionDiagnostic, SessionLeaseRole,
-    SessionRef, StoreHealth, SuppressedAttemptDiagnostic, SurfaceVisibility, TurnOutcome,
-    UPDATING_RETRY_AFTER_MS, WakeDiagnosticsResponse,
+    DaemonPhase, DetachedLaunchDiagnostic, LastConfirmationDiagnostic, LocalReadiness,
+    MAX_DIAGNOSTICS_LIMIT, ObservedEvidence, PROTOCOL_VERSION, PendingWorkDiagnostic,
+    SessionDiagnostic, SessionLeaseRole, SessionRef, StoreHealth, SuppressedAttemptDiagnostic,
+    SurfaceVisibility, TurnOutcome, UPDATING_RETRY_AFTER_MS, WakeDiagnosticsResponse,
 };
 use crate::paths::{ProfilePaths, ReadLockState, path_exists_checked};
 use crate::store::{map_sqlite_err, open_readonly_checked, truncate_to_millis};
@@ -118,6 +118,7 @@ pub fn wake_diagnostics(
     let sessions = if meta.schema_version >= 3 {
         read_session_diagnostics(
             &conn,
+            meta.schema_version,
             effective_session.as_ref(),
             harness_filter,
             effective_consumer.as_deref(),
@@ -206,8 +207,10 @@ fn filter_visible_delivery_ids(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_session_diagnostics(
     conn: &Connection,
+    schema_version: i32,
     session_filter: Option<&SessionRef>,
     harness_filter: Option<&str>,
     consumer_filter: Option<&str>,
@@ -307,6 +310,12 @@ fn read_session_diagnostics(
             exclude_session_pinned,
         )?;
 
+        let detached_launch = if schema_version >= 5 && !exclude_session_pinned {
+            read_latest_detached_launch(conn, &sr, consumer_filter, allowed_consumers, now_ms)?
+        } else {
+            None
+        };
+
         if consumer_filter.is_some() || allowed_consumers.is_some() {
             let matches_att = active_attachments
                 .iter()
@@ -335,7 +344,7 @@ fn read_session_diagnostics(
                 }
                 found
             };
-            if !matches_att && !matches_attempt {
+            if !matches_att && !matches_attempt && detached_launch.is_none() {
                 continue;
             }
         }
@@ -353,9 +362,195 @@ fn read_session_diagnostics(
             in_flight_attempt,
             interrupted_attempts,
             last_confirmation,
+            detached_launch,
         });
     }
+
+    // Also include sessions that have detached launch records without a prior session_leases row.
+    if schema_version >= 5 && !exclude_session_pinned {
+        let mut seen: BTreeSet<(String, String, String)> = out
+            .iter()
+            .map(|s| {
+                (
+                    s.session_ref.harness.clone(),
+                    s.session_ref.host_profile.clone(),
+                    s.session_ref.session_id.clone(),
+                )
+            })
+            .collect();
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT harness, host_profile, session_id \
+                 FROM resume_detached_launches \
+                 ORDER BY harness ASC, host_profile ASC, session_id ASC",
+            )
+            .map_err(|e| map_sqlite_err(e, "prepare detached-only diagnostics sessions"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_err(e, "query detached-only diagnostics sessions"))?;
+        for r in rows {
+            let (h, hp, sid) =
+                r.map_err(|e| map_sqlite_err(e, "read detached-only diagnostics session"))?;
+            if !seen.insert((h.clone(), hp.clone(), sid.clone())) {
+                continue;
+            }
+            let sr = SessionRef {
+                harness: h,
+                host_profile: hp,
+                session_id: sid,
+            };
+            if let Some(sf) = session_filter
+                && sf != &sr
+            {
+                continue;
+            }
+            if let Some(hf) = harness_filter
+                && sr.harness != hf
+            {
+                continue;
+            }
+            let Some(detached_launch) =
+                read_latest_detached_launch(conn, &sr, consumer_filter, allowed_consumers, now_ms)?
+            else {
+                continue;
+            };
+            out.push(SessionDiagnostic {
+                session_ref: sr,
+                owner_epoch: 0,
+                owner_attachment_id: None,
+                owner_lease_expires_at: None,
+                owner_lease_expired: false,
+                session_stopped: false,
+                stopped_reason: None,
+                stopped_at: None,
+                active_attachments: Vec::new(),
+                in_flight_attempt: None,
+                interrupted_attempts: Vec::new(),
+                last_confirmation: None,
+                detached_launch: Some(detached_launch),
+            });
+        }
+    }
+
     Ok(out)
+}
+
+fn read_latest_detached_launch(
+    conn: &Connection,
+    sr: &SessionRef,
+    consumer_filter: Option<&str>,
+    allowed_consumers: Option<&[String]>,
+    now_ms: i64,
+) -> Result<Option<DetachedLaunchDiagnostic>> {
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i32>,
+        String,
+        String,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT launch_id, launcher_id, occurrence_id, delivery_id, consumer_id, surface_kind, \
+                    state, attach_deadline_at, attach_deadline_at_ms, attached_attachment_id, \
+                    error_code, reason, surface_exit_code, created_at, updated_at, finished_at \
+             FROM resume_detached_launches \
+             WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3 \
+             ORDER BY created_at_unix_ms DESC LIMIT 1",
+            params![&sr.harness, &sr.host_profile, &sr.session_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "read latest detached launch diagnostic"))?;
+
+    let Some((
+        launch_id,
+        launcher_id,
+        occurrence_id,
+        delivery_id,
+        consumer_id,
+        surface_kind,
+        mut state,
+        attach_deadline_at,
+        attach_deadline_at_ms,
+        attached_attachment_id,
+        mut error_code,
+        mut reason,
+        surface_exit_code,
+        created_at,
+        updated_at,
+        finished_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    if !consumer_visible(&consumer_id, consumer_filter, allowed_consumers) {
+        return Ok(None);
+    }
+
+    if matches!(state.as_str(), "spawning" | "awaiting_attach") && attach_deadline_at_ms <= now_ms {
+        state = "timed_out".to_string();
+        if error_code.is_none() {
+            error_code = Some(ErrorCode::ServiceUnavailable.as_str().to_string());
+        }
+        if reason.is_none() {
+            reason = Some("detached_attach_timed_out".to_string());
+        }
+    }
+
+    Ok(Some(DetachedLaunchDiagnostic {
+        launch_id,
+        launcher_id,
+        occurrence_id,
+        delivery_id: delivery_id.max(0) as u64,
+        surface_kind,
+        state,
+        attach_deadline_at,
+        attached_attachment_id,
+        error_code,
+        reason,
+        surface_exit_code,
+        created_at,
+        updated_at,
+        finished_at,
+    }))
 }
 
 fn read_active_attachments(

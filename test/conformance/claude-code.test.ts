@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import {
   registerConformanceSuite,
   type ConformanceHarness,
@@ -48,6 +50,7 @@ class ClaudeCodeModView implements ConformanceView {
   private turnSeq = 0;
   private inFlightRuns = 0;
   private readonly ctx: Record<string, unknown>;
+  private readonly cwd: string;
   readonly wakeSubmissions: ObservedWakeSubmission[] = [];
   onBeforeProcessRun?: (argv: string[]) => Promise<void> | void;
   interceptProcessRun?: (argv: string[]) => { exitCode: number; stdout: string; stderr: string } | null;
@@ -57,9 +60,12 @@ class ClaudeCodeModView implements ConformanceView {
     sharedStore: SharedModStore,
     sessionId: string,
     leaseTtlSeconds = 30,
+    extraEnv: Record<string, string> = {},
+    cwd = "/work",
   ) {
     this.sharedStore = sharedStore;
     this.currentSessionId = sessionId;
+    this.cwd = cwd;
     this.envMap = {
       AGENT_WAKE_BIN: ensureAgentWakeBinary(),
       AGENT_WAKE_STATE_DIR: producer.stateDir,
@@ -67,6 +73,7 @@ class ClaudeCodeModView implements ConformanceView {
       AGENT_WAKE_HOST_PROFILE: "default",
       AGENT_WAKE_CLAUDE_POLL_MS: "5000",
       AGENT_WAKE_CLAUDE_LEASE_TTL: String(leaseTtlSeconds),
+      ...extraEnv,
     };
 
     this.ctx = {
@@ -295,7 +302,11 @@ class ClaudeCodeModView implements ConformanceView {
   }
 
   async start(): Promise<void> {
-    await this.emit("session.start", { surface: "terminal", isInteractive: true, cwd: "/work" }, { cwd: "/work" });
+    await this.emit(
+      "session.start",
+      { surface: "terminal", isInteractive: true, cwd: this.cwd },
+      { cwd: this.cwd },
+    );
     await this.drainAfterTimers();
     await this.waitForIdle();
   }
@@ -381,16 +392,22 @@ class ClaudeCodeModView implements ConformanceView {
     delaySeconds: number;
     summary: string;
     subjectRef?: string;
+    policy?: string;
   }): Promise<{ timerId: string }> {
     const res = await this.emit("tool.call", {
       tool: "mcp__agent-wake__schedule",
       delay_seconds: opts.delaySeconds,
       summary: opts.summary,
       subject_ref: opts.subjectRef ?? "reminder",
-      policy: "wake_if_open",
+      policy: opts.policy ?? "wake_if_open",
     });
     const parsed = JSON.parse(String(res.result)) as { timer_id: string };
     return { timerId: parsed.timer_id };
+  }
+
+  async runCommand(args: string): Promise<string> {
+    const res = await this.emit("command.run", { command: "agent-wake", args });
+    return String(res.text ?? "");
   }
 
   async ackDeliveries(deliveryIds: number[]): Promise<void> {
@@ -594,6 +611,134 @@ test("[conformance:claude-code-mod] fires due scheduled reminder via offline-sch
 
     await view.close();
   } finally {
+    producer.cleanup();
+  }
+});
+
+test("[conformance:claude-code-mod] captures surface context and reopens via detached launcher into live session", async () => {
+  const producer = FixtureProducer.create("aw16-cc-detached-");
+  const workDir = mkdtempSync(join(tmpdir(), "aw16-cc-work-"));
+  try {
+    const sessionId = "cc-detached-sess";
+    const consumerId = `claude-code:${sessionId}`;
+    const bin = ensureAgentWakeBinary();
+
+    const fakeAgent = join(workDir, "fake-claude");
+    writeFileSync(fakeAgent, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeAgent, 0o755);
+
+    const payloadPath = join(workDir, "surface-payload.json");
+    const surfaceShim = join(workDir, "surface-shim.sh");
+    writeFileSync(surfaceShim, `#!/bin/sh\nset -eu\ncat > "${payloadPath}"\nexit 0\n`);
+    chmodSync(surfaceShim, 0o755);
+
+    execFileSync(
+      bin,
+      [
+        "--json",
+        "--state-dir",
+        producer.stateDir,
+        "--profile",
+        producer.profile,
+        "config",
+        "set-resume-launcher",
+        "cc-detached",
+        "--harness",
+        "claude-code",
+        "--mode",
+        "detached",
+        "--surface",
+        "custom",
+        "--surface-executable",
+        surfaceShim,
+        "--attach-timeout-seconds",
+        "60",
+        "--executable",
+        fakeAgent,
+        "--arg",
+        "--resume",
+        "--arg",
+        "{session_id}",
+      ],
+      { env: buildCleanEnv() },
+    );
+
+    const sharedStore = createSharedModStore();
+    const view1 = new ClaudeCodeModView(
+      producer,
+      sharedStore,
+      sessionId,
+      30,
+      {
+        REX_SESSION: "rex-sess-42",
+        REX_BLOCK: "rex-blk-7",
+        REX_SERVER: "http://127.0.0.1:7777",
+      },
+      workDir,
+    );
+    await view1.start();
+    await view1.poll();
+
+    // Verify automatic surface context capture on resume registration.
+    const listed = JSON.parse(
+      execFileSync(
+        bin,
+        ["--json", "--state-dir", producer.stateDir, "--profile", producer.profile, "resume", "list"],
+        { env: buildCleanEnv(), encoding: "utf8" },
+      ),
+    ) as { registrations: Array<{ session_ref: { session_id: string }; surface_kind?: string; surface_context?: Record<string, string> }> };
+    const reg = listed.registrations.find((r) => r.session_ref.session_id === sessionId);
+    assert.ok(reg, "expected Claude Code adapter to auto-register resumable session");
+    assert.equal(reg.surface_kind, "rex");
+    assert.equal(reg.surface_context?.session_id, "rex-sess-42");
+    assert.equal(reg.surface_context?.block_id, "rex-blk-7");
+
+    // Schedule a resume_if_closed reminder via the operator slash command and close the first view.
+    const schedRes = await view1.runCommand("schedule --resume 0s Detached reopen wake for Claude Code");
+    assert.ok(
+      schedRes.includes("policy: resume_if_closed"),
+      `expected slash command to schedule resume_if_closed, got: ${schedRes}`,
+    );
+    await view1.close();
+
+    // Fire due timer and dispatch detached surface launcher.
+    producer.tickScheduler();
+    const runRes = JSON.parse(
+      execFileSync(
+        bin,
+        ["--json", "--state-dir", producer.stateDir, "--profile", producer.profile, "resume", "run"],
+        { env: buildCleanEnv(), encoding: "utf8" },
+      ),
+    ) as { results: Array<{ outcome: string; surface_kind?: string }> };
+    assert.equal(runRes.results.length, 1);
+    assert.equal(runRes.results[0].outcome, "detached_launched");
+
+    const launchedPayload = JSON.parse(readFileSync(payloadPath, "utf8")) as {
+      cwd: string;
+      argv: string[];
+      surface_context?: Record<string, string>;
+    };
+    assert.equal(launchedPayload.cwd, workDir);
+    assert.deepEqual(launchedPayload.argv, [fakeAgent, "--resume", sessionId]);
+    assert.equal(launchedPayload.surface_context?.session_id, "rex-sess-42");
+
+    // Reopened interactive Claude Code tab attaches via normal live handshake, receives wake once, stays open.
+    const view2 = new ClaudeCodeModView(producer, sharedStore, sessionId, 30, {}, workDir);
+    await view2.start();
+    const row = await eventually(async () => {
+      await view2.poll();
+      const found = producer.listDeliveries(consumerId, true).find((d) => d.summary === "Detached reopen wake for Claude Code");
+      return found?.wake_status === "confirmed" ? found : null;
+    });
+    assert.equal(row.wake_status, "confirmed");
+    assert.equal(view2.wakeSubmissions.length, 1);
+
+    const diag = producer.diagnostics(consumerId);
+    const pw = diag.pending_work.find((p) => p.consumer_id === consumerId);
+    assert.equal(pw?.interrupted_count ?? 0, 0);
+    await view2.close();
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
     producer.cleanup();
   }
 });

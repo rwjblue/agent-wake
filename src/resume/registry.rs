@@ -1,5 +1,6 @@
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Map, Value};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -7,11 +8,12 @@ use crate::config::{CallerContext, ProfileConfig};
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{
     AttemptState, Capabilities, DEFAULT_RESUME_HANDOFF_TTL_SECONDS, DaemonPhase,
-    ExclusionMechanism, LocalReadiness, PROTOCOL_VERSION, PendingResumeCandidate,
-    ResolvedResumeTarget, ResumeClaimRequest, ResumeClaimResponse, ResumeListResponse,
-    ResumePendingResponse, ResumeRegisterRequest, ResumeRegisterResponse, ResumeUnregisterRequest,
-    ResumeUnregisterResponse, SessionRef, SessionRegistrationRecord, StoreHealth,
-    SurfaceVisibility, UPDATING_RETRY_AFTER_MS, WakeStatus,
+    ExclusionMechanism, LocalReadiness, MAX_SURFACE_CONTEXT_BYTES, PROTOCOL_VERSION,
+    PendingResumeCandidate, ResolvedResumeTarget, ResumeClaimRequest, ResumeClaimResponse,
+    ResumeLaunchMode, ResumeListResponse, ResumePendingResponse, ResumeRegisterRequest,
+    ResumeRegisterResponse, ResumeUnregisterRequest, ResumeUnregisterResponse, SessionRef,
+    SessionRegistrationRecord, StoreHealth, SurfaceVisibility, TerminalSurfaceKind,
+    UPDATING_RETRY_AFTER_MS, WakeStatus,
 };
 use crate::notice::render_static_notice;
 use crate::paths::{ProfilePaths, ReadLockState, path_exists_checked};
@@ -29,6 +31,7 @@ use crate::wake::{
 };
 
 use super::lock::verify_exclusive_writer_lock_held;
+use super::surface::resolve_surface_executable;
 
 fn validate_abs_path(field: &str, value: &str) -> Result<()> {
     if value.is_empty()
@@ -57,6 +60,70 @@ fn validate_exclusion_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_surface_kind(kind: &str) -> Result<()> {
+    if kind.is_empty()
+        || kind.len() > 64
+        || !kind.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+    {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            "Field 'surface_kind' must be 1..=64 lowercase ASCII letters, digits, '.', '_', or '-'.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_surface_context(ctx: &Map<String, Value>) -> Result<String> {
+    for key in ctx.keys() {
+        if key.is_empty() || key.len() > 128 || key.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(ApiError::new(
+                ErrorCode::InvalidPayload,
+                "Field 'surface_context' contains an invalid key.",
+            ));
+        }
+    }
+    let encoded = serde_json::to_string(ctx).map_err(|e| {
+        ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!("Failed to serialize surface_context: {}", e),
+        )
+    })?;
+    if encoded.len() > MAX_SURFACE_CONTEXT_BYTES {
+        return Err(ApiError::new(
+            ErrorCode::InvalidPayload,
+            format!(
+                "Field 'surface_context' exceeds maximum serialized size of {} bytes.",
+                MAX_SURFACE_CONTEXT_BYTES
+            ),
+        ));
+    }
+    Ok(encoded)
+}
+
+fn parse_surface_context_json(raw: Option<String>) -> Result<Option<Map<String, Value>>> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let val: Value = serde_json::from_str(&text).map_err(|e| {
+        ApiError::new(
+            ErrorCode::CorruptStore,
+            format!(
+                "Corrupt surface_context_json in session_registrations: {}",
+                e
+            ),
+        )
+    })?;
+    match val {
+        Value::Object(map) => Ok(Some(map)),
+        _ => Err(ApiError::new(
+            ErrorCode::CorruptStore,
+            "Corrupt surface_context_json in session_registrations: expected JSON object.",
+        )),
+    }
+}
+
 pub(crate) fn load_registration_tx(
     tx: &Transaction<'_>,
     sr: &SessionRef,
@@ -67,6 +134,17 @@ pub(crate) fn load_registration_tx(
 pub(crate) fn load_registration_conn(
     conn: &Connection,
     sr: &SessionRef,
+) -> Result<Option<SessionRegistrationRecord>> {
+    let schema_version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap_or(5);
+    load_registration_conn_with_version(conn, sr, schema_version)
+}
+
+pub(crate) fn load_registration_conn_with_version(
+    conn: &Connection,
+    sr: &SessionRef,
+    schema_version: i32,
 ) -> Result<Option<SessionRegistrationRecord>> {
     #[allow(clippy::type_complexity)]
     let raw: Option<(
@@ -79,13 +157,16 @@ pub(crate) fn load_registration_conn(
         String,
         String,
         Option<String>,
+        Option<String>,
+        Option<String>,
         i64,
         String,
         String,
-    )> = conn
-        .query_row(
+    )> = if schema_version >= 5 {
+        conn.query_row(
             "SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
-                    exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at \
+                    exclusion_key, exclusion_mechanism, launcher_id, surface_kind, surface_context_json, \
+                    archived, created_at, updated_at \
              FROM session_registrations \
              WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3",
             params![&sr.harness, &sr.host_profile, &sr.session_id],
@@ -103,11 +184,42 @@ pub(crate) fn load_registration_conn(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
                 ))
             },
         )
         .optional()
-        .map_err(|e| map_sqlite_err(e, "load session_registration"))?;
+        .map_err(|e| map_sqlite_err(e, "load session_registration"))?
+    } else {
+        conn.query_row(
+            "SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
+                    exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at \
+             FROM session_registrations \
+             WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3",
+            params![&sr.harness, &sr.host_profile, &sr.session_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    None,
+                    None,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "load session_registration"))?
+    };
 
     let Some(r) = raw else {
         return Ok(None);
@@ -124,15 +236,18 @@ pub(crate) fn load_registration_conn(
         exclusion_key: r.6,
         exclusion_mechanism: ExclusionMechanism::from_str(&r.7)?,
         launcher_id: r.8,
-        archived: r.9 != 0,
-        created_at: r.10,
-        updated_at: r.11,
+        surface_kind: r.9,
+        surface_context: parse_surface_context_json(r.10)?,
+        archived: r.11 != 0,
+        created_at: r.12,
+        updated_at: r.13,
     }))
 }
 
 /// Registers or updates local trusted metadata for a managed resumable session
-/// (`docs/protocol.md` §6.4). Registration records exact saved target paths and canonical
-/// exclusion key; it never grants launch permission by itself.
+/// (`docs/protocol.md` §6.4). Registration records exact saved target paths, canonical
+/// exclusion key, and optional opaque terminal surface hints; it never grants launch permission
+/// by itself.
 pub fn resume_register(
     paths: &ProfilePaths,
     caller: &CallerContext,
@@ -142,11 +257,20 @@ pub fn resume_register(
     validate_session_ref(&req.session_ref)?;
     validate_consumer_id(&req.consumer_id)?;
     validate_abs_path("workspace_path", &req.workspace_path)?;
-    validate_abs_path("session_path", &req.session_path)?;
+    if !req.session_path.is_empty() {
+        validate_abs_path("session_path", &req.session_path)?;
+    }
     validate_exclusion_key(&req.exclusion_key)?;
     if let Some(lid) = &req.launcher_id {
         validate_opaque_id("launcher_id", lid)?;
     }
+    if let Some(sk) = &req.surface_kind {
+        validate_surface_kind(sk)?;
+    }
+    let encoded_surface_ctx = match &req.surface_context {
+        Some(ctx) => Some(validate_surface_context(ctx)?),
+        None => None,
+    };
     caller.authorize_resume_register(&req.session_ref, Some(&req.consumer_id))?;
 
     let (_shared, mut conn, meta) = open_writable_latest_rw(paths, now)?;
@@ -200,13 +324,38 @@ pub fn resume_register(
         .launcher_id
         .clone()
         .or_else(|| existing.as_ref().and_then(|e| e.launcher_id.clone()));
+    let preserve_existing_surface = req.surface_kind.is_none() && req.surface_context.is_none();
+    let effective_surface_kind = if preserve_existing_surface {
+        existing.as_ref().and_then(|e| e.surface_kind.clone())
+    } else {
+        req.surface_kind.clone()
+    };
+    let effective_surface_context = if preserve_existing_surface {
+        existing.as_ref().and_then(|e| e.surface_context.clone())
+    } else {
+        req.surface_context.clone()
+    };
+    let effective_surface_ctx_json = if preserve_existing_surface {
+        match &effective_surface_context {
+            Some(ctx) => Some(serde_json::to_string(ctx).map_err(|e| {
+                ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!("Failed to serialize preserved surface_context: {}", e),
+                )
+            })?),
+            None => None,
+        }
+    } else {
+        encoded_surface_ctx
+    };
     let archived_int: i64 = if req.archived { 1 } else { 0 };
 
     tx.execute(
         "INSERT INTO session_registrations \
          (harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
-          exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+          exclusion_key, exclusion_mechanism, launcher_id, surface_kind, surface_context_json, \
+          archived, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
          ON CONFLICT(harness, host_profile, session_id) DO UPDATE SET \
            consumer_id = excluded.consumer_id, \
            workspace_path = excluded.workspace_path, \
@@ -214,6 +363,8 @@ pub fn resume_register(
            exclusion_key = excluded.exclusion_key, \
            exclusion_mechanism = excluded.exclusion_mechanism, \
            launcher_id = COALESCE(excluded.launcher_id, session_registrations.launcher_id), \
+           surface_kind = excluded.surface_kind, \
+           surface_context_json = excluded.surface_context_json, \
            archived = excluded.archived, \
            updated_at = excluded.updated_at",
         params![
@@ -226,6 +377,8 @@ pub fn resume_register(
             &req.exclusion_key,
             req.exclusion_mechanism.as_str(),
             effective_launcher_id.as_deref(),
+            effective_surface_kind.as_deref(),
+            effective_surface_ctx_json.as_deref(),
             archived_int,
             &created_at,
             &now_s,
@@ -249,6 +402,8 @@ pub fn resume_register(
             exclusion_key: req.exclusion_key.clone(),
             exclusion_mechanism: req.exclusion_mechanism,
             launcher_id: effective_launcher_id,
+            surface_kind: effective_surface_kind,
+            surface_context: effective_surface_context,
             archived: req.archived,
             created_at,
             updated_at: now_s,
@@ -402,36 +557,95 @@ pub fn resume_list(
         _ => None,
     };
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
-                    exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at \
-             FROM session_registrations \
-             ORDER BY harness ASC, host_profile ASC, session_id ASC",
-        )
-        .map_err(|e| map_sqlite_err(e, "prepare resume.list"))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, String>(11)?,
-            ))
-        })
-        .map_err(|e| map_sqlite_err(e, "query resume.list"))?;
+    #[allow(clippy::type_complexity)]
+    let raw_rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        String,
+        String,
+    )> = if meta.schema_version >= 5 {
+        let mut stmt = conn
+            .prepare(
+                "SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
+                        exclusion_key, exclusion_mechanism, launcher_id, surface_kind, surface_context_json, \
+                        archived, created_at, updated_at \
+                 FROM session_registrations \
+                 ORDER BY harness ASC, host_profile ASC, session_id ASC",
+            )
+            .map_err(|e| map_sqlite_err(e, "prepare resume.list"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, i64>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_err(e, "query resume.list"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err(e, "read resume.list row"))?);
+        }
+        out
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path, \
+                        exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at \
+                 FROM session_registrations \
+                 ORDER BY harness ASC, host_profile ASC, session_id ASC",
+            )
+            .map_err(|e| map_sqlite_err(e, "prepare resume.list"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    None,
+                    None,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_err(e, "query resume.list"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| map_sqlite_err(e, "read resume.list row"))?);
+        }
+        out
+    };
 
     let mut registrations = Vec::new();
-    for r in rows {
-        let r = r.map_err(|e| map_sqlite_err(e, "read resume.list row"))?;
+    for r in raw_rows {
         let sr = SessionRef {
             harness: r.0,
             host_profile: r.1,
@@ -466,9 +680,11 @@ pub fn resume_list(
             exclusion_key: r.6,
             exclusion_mechanism: ExclusionMechanism::from_str(&r.7)?,
             launcher_id: r.8,
-            archived: r.9 != 0,
-            created_at: r.10,
-            updated_at: r.11,
+            surface_kind: r.9,
+            surface_context: parse_surface_context_json(r.10)?,
+            archived: r.11 != 0,
+            created_at: r.12,
+            updated_at: r.13,
         });
     }
 
@@ -651,17 +867,18 @@ pub fn resume_pending(
         {
             continue;
         }
-        let (status, reason, resolved_launcher_id) = classify_pending_candidate(
-            &conn,
-            &cfg,
-            meta.schema_version,
-            &meta.store_incarnation_id,
-            &grant_inc,
-            &sr,
-            grace_until_ms,
-            grant_expires_at_ms,
-            now_ms,
-        )?;
+        let (status, reason, resolved_launcher_id, launch_mode, surface_kind) =
+            classify_pending_candidate(
+                &conn,
+                &cfg,
+                meta.schema_version,
+                &meta.store_incarnation_id,
+                &grant_inc,
+                &sr,
+                grace_until_ms,
+                grant_expires_at_ms,
+                now_ms,
+            )?;
         candidates.push(PendingResumeCandidate {
             delivery_id: did as u64,
             occurrence_id: occ_id,
@@ -674,6 +891,8 @@ pub fn resume_pending(
             status,
             reason,
             resolved_launcher_id,
+            launch_mode,
+            surface_kind,
         });
     }
 
@@ -688,7 +907,7 @@ pub fn resume_pending(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn classify_pending_candidate(
     conn: &Connection,
     cfg: &ProfileConfig,
@@ -699,11 +918,19 @@ fn classify_pending_candidate(
     grace_until_ms: i64,
     grant_expires_at_ms: i64,
     now_ms: i64,
-) -> Result<(String, Option<String>, Option<String>)> {
+) -> Result<(
+    String,
+    Option<String>,
+    Option<String>,
+    Option<ResumeLaunchMode>,
+    Option<TerminalSurfaceKind>,
+)> {
     if grant_incarnation != active_incarnation {
         return Ok((
             "expired_past_grace".to_string(),
             Some("store_incarnation_mismatch".to_string()),
+            None,
+            None,
             None,
         ));
     }
@@ -711,6 +938,8 @@ fn classify_pending_candidate(
         return Ok((
             "expired_past_grace".to_string(),
             Some("past_grace_or_expiry".to_string()),
+            None,
+            None,
             None,
         ));
     }
@@ -731,12 +960,16 @@ fn classify_pending_candidate(
                 "session_stopped".to_string(),
                 Some("session_stopped".to_string()),
                 None,
+                None,
+                None,
             ));
         }
         if owner.is_some() && owner_exp_ms.is_none_or(|exp| exp > now_ms) {
             return Ok((
                 "live_session_open".to_string(),
                 Some("live_attachment_owns_session".to_string()),
+                None,
+                None,
                 None,
             ));
         }
@@ -756,6 +989,8 @@ fn classify_pending_candidate(
             "interrupted_recovery_required".to_string(),
             Some("wake_interrupted_recovery_required".to_string()),
             None,
+            None,
+            None,
         ));
     }
 
@@ -774,7 +1009,33 @@ fn classify_pending_candidate(
             "live_session_open".to_string(),
             Some("in_flight_attempt".to_string()),
             None,
+            None,
+            None,
         ));
+    }
+
+    if schema_version >= 5 {
+        let active_detached: Option<(String, String)> = conn
+            .query_row(
+                "SELECT launcher_id, surface_kind FROM resume_detached_launches \
+                 WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3 \
+                   AND state IN ('spawning', 'awaiting_attach') \
+                   AND attach_deadline_at_ms > ?4 \
+                 LIMIT 1",
+                params![&sr.harness, &sr.host_profile, &sr.session_id, now_ms],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err(e, "check active detached launch for pending candidate"))?;
+        if let Some((lid, sk)) = active_detached {
+            return Ok((
+                "launch_in_flight".to_string(),
+                Some("detached_launch_awaiting_attach".to_string()),
+                Some(lid),
+                Some(ResumeLaunchMode::Detached),
+                TerminalSurfaceKind::from_str(&sk).ok(),
+            ));
+        }
     }
 
     if schema_version < 4 {
@@ -782,13 +1043,17 @@ fn classify_pending_candidate(
             "unregistered".to_string(),
             Some("session_not_registered".to_string()),
             None,
+            None,
+            None,
         ));
     }
 
-    let Some(reg) = load_registration_conn(conn, sr)? else {
+    let Some(reg) = load_registration_conn_with_version(conn, sr, schema_version)? else {
         return Ok((
             "unregistered".to_string(),
             Some("session_not_registered".to_string()),
+            None,
+            None,
             None,
         ));
     };
@@ -796,6 +1061,8 @@ fn classify_pending_candidate(
         return Ok((
             "archived".to_string(),
             Some("session_archived".to_string()),
+            None,
+            None,
             None,
         ));
     }
@@ -811,18 +1078,33 @@ fn classify_pending_candidate(
                 "launcher_missing".to_string(),
                 Some("no_enabled_resume_launcher".to_string()),
                 None,
+                None,
+                None,
             ));
         }
         Err(err) => {
-            return Ok(("launcher_missing".to_string(), Some(err.message), None));
+            return Ok((
+                "launcher_missing".to_string(),
+                Some(err.message),
+                None,
+                None,
+                None,
+            ));
         }
     };
 
-    if resolved.1.exclusion_mechanism != reg.exclusion_mechanism {
+    let mode = resolved.1.mode;
+    let surface = resolved.1.surface;
+
+    if mode == ResumeLaunchMode::Supervised
+        && resolved.1.exclusion_mechanism != reg.exclusion_mechanism
+    {
         return Ok((
             "launcher_missing".to_string(),
             Some("exclusion_mechanism_mismatch".to_string()),
             Some(resolved.0),
+            Some(mode),
+            surface,
         ));
     }
     if !Path::new(&reg.workspace_path).is_dir() {
@@ -830,13 +1112,24 @@ fn classify_pending_candidate(
             "workspace_missing".to_string(),
             Some("workspace_path_missing".to_string()),
             Some(resolved.0),
+            Some(mode),
+            surface,
         ));
     }
-    if !Path::new(&reg.session_path).is_file() {
+    let needs_session_path = mode == ResumeLaunchMode::Supervised
+        || !reg.session_path.is_empty()
+        || resolved
+            .1
+            .args
+            .iter()
+            .any(|arg| arg.contains("{session_path}"));
+    if needs_session_path && !Path::new(&reg.session_path).is_file() {
         return Ok((
             "session_artifact_missing".to_string(),
             Some("session_path_missing".to_string()),
             Some(resolved.0),
+            Some(mode),
+            surface,
         ));
     }
     if !is_executable_file(Path::new(&resolved.1.executable)) {
@@ -844,6 +1137,17 @@ fn classify_pending_candidate(
             "launcher_missing".to_string(),
             Some("launcher_executable_unavailable".to_string()),
             Some(resolved.0),
+            Some(mode),
+            surface,
+        ));
+    }
+    if mode == ResumeLaunchMode::Detached && resolve_surface_executable(resolved.1).is_none() {
+        return Ok((
+            "launcher_missing".to_string(),
+            Some("surface_executable_unavailable".to_string()),
+            Some(resolved.0),
+            Some(mode),
+            surface,
         ));
     }
 
@@ -862,10 +1166,18 @@ fn classify_pending_candidate(
             "rate_limited".to_string(),
             Some("max_launches_per_hour_exceeded".to_string()),
             Some(resolved.0),
+            Some(mode),
+            surface,
         ));
     }
 
-    Ok(("ready".to_string(), None, Some(resolved.0)))
+    Ok((
+        "ready".to_string(),
+        None,
+        Some(resolved.0),
+        Some(mode),
+        surface,
+    ))
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -1230,6 +1542,30 @@ pub fn resume_claim(
             format!(
                 "Session already has in-flight wake attempt '{}'; refusing duplicate resume.",
                 sanitize_for_display(&existing_attempt)
+            ),
+        ));
+    }
+
+    let active_detached: Option<String> = tx
+        .query_row(
+            "SELECT launch_id FROM resume_detached_launches \
+             WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3 \
+               AND state IN ('spawning', 'awaiting_attach') LIMIT 1",
+            params![
+                &req.session_ref.harness,
+                &req.session_ref.host_profile,
+                &req.session_ref.session_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "resume.claim check active detached launch"))?;
+    if let Some(existing_launch) = active_detached {
+        return Err(ApiError::new(
+            ErrorCode::LeaseHeldByOther,
+            format!(
+                "Session already has detached resume launch '{}' awaiting attach; refusing duplicate resume.",
+                sanitize_for_display(&existing_launch)
             ),
         ));
     }
@@ -1627,6 +1963,8 @@ pub fn resume_claim(
             exclusion_key: reg.exclusion_key,
             exclusion_mechanism: reg.exclusion_mechanism,
             launcher_id: reg.launcher_id,
+            surface_kind: reg.surface_kind,
+            surface_context: reg.surface_context,
         },
     })
 }

@@ -593,6 +593,75 @@ pub(crate) fn sweep_expired_tx(tx: &Transaction<'_>, now: DateTime<Utc>) -> Resu
         }
     }
 
+    // 5. Expire detached interactive resume launches whose attach_deadline_at_ms <= now_ms.
+    // Leaves the triggering delivery `pending` and unread (never `interrupted`) while releasing
+    // the per-session in-flight lock and recording a clear diagnostic suppression.
+    let expired_detached: Vec<(String, i64, String, String, String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT launch_id, delivery_id, consumer_id, harness, host_profile, session_id \
+                 FROM resume_detached_launches \
+                 WHERE state IN ('spawning', 'awaiting_attach') AND attach_deadline_at_ms <= ?1",
+            )
+            .map_err(|e| map_sqlite_err(e, "prepare expired detached launches"))?;
+        let rows = stmt
+            .query_map(params![now_ms], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .map_err(|e| map_sqlite_err(e, "query expired detached launches"))?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| map_sqlite_err(e, "read expired detached launch"))?);
+        }
+        list
+    };
+
+    for (launch_id, delivery_id, consumer_id, harness, host_profile, session_id) in expired_detached
+    {
+        let updated = tx
+            .execute(
+                "UPDATE resume_detached_launches \
+                 SET state = 'timed_out', error_code = ?1, reason = 'detached_attach_timed_out', \
+                     updated_at = ?2, finished_at = ?2 \
+                 WHERE launch_id = ?3 AND state IN ('spawning', 'awaiting_attach')",
+                params![ErrorCode::ServiceUnavailable.as_str(), &now_s, &launch_id],
+            )
+            .map_err(|e| map_sqlite_err(e, "timeout detached launch"))?;
+        if updated > 0 {
+            tx.execute(
+                "UPDATE resume_launch_log \
+                 SET outcome = 'detached_attach_timed_out', finished_at = ?1 \
+                 WHERE launch_id = ?2",
+                params![&now_s, &launch_id],
+            )
+            .map_err(|e| map_sqlite_err(e, "update detached launch log on timeout"))?;
+            let sr = SessionRef {
+                harness,
+                host_profile,
+                session_id,
+            };
+            record_suppression(
+                tx,
+                now,
+                &consumer_id,
+                &sr,
+                None,
+                None,
+                "timed_out",
+                Some(ErrorCode::ServiceUnavailable.as_str()),
+                "detached_attach_timed_out",
+                &[delivery_id.max(0) as u64],
+            )?;
+        }
+    }
+
     Ok(())
 }
 

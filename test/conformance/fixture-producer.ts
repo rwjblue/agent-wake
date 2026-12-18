@@ -57,11 +57,18 @@ export interface DiagnosticsResponse {
       confirmed_at?: string;
       turn_outcome?: string | null;
     } | null;
+    detached_launch?: {
+      launch_id: string;
+      surface_kind: string;
+      state: string;
+      delivery_id: number;
+    } | null;
   }>;
   pending_work: Array<{
     consumer_id: string;
     unread_count: number;
     wakeable_count: number;
+    interrupted_count?: number;
     resume_eligible_count?: number;
   }>;
   suppressed_attempts: Array<{

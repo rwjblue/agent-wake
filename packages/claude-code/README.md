@@ -73,12 +73,43 @@ and session reference `claude-code/<host_profile>/<session_id>`.
   - `/agent-wake status`
   - `/agent-wake inbox [delivery_id]`
   - `/agent-wake ack <delivery_id...> | --all`
-  - `/agent-wake schedule <delay|rfc3339> <summary>`
+  - `/agent-wake schedule [--resume] <delay|rfc3339> <summary>`
   - `/agent-wake timers [--all]`
   - `/agent-wake cancel <timer_id>`
   - `/agent-wake stop` / `/agent-wake resume`
   - `/agent-wake recover <attempt_id> <dismiss|retry> [--verified-old-sender-stopped]`
   - `/agent-wake scheduler [status|start|stop|tick]`
+
+## Closed-Session Interactive Resume
+
+When you start an interactive Claude Code terminal chat with this plugin loaded, the plugin automatically registers your session workspace and terminal surface context (`rex`, `tmux`, `zellij`, or `ghostty`) with `agent-wake resume register`.
+
+Configure a detached launcher once for your terminal surface (replace `rex` with `tmux`, `zellij`, `ghostty`, or `custom --surface-executable /abs/path/to/script`):
+
+```sh
+CLAUDE_BIN="$(command -v claude)"
+
+agent-wake config set-resume-launcher claude-interactive \
+  --harness claude-code \
+  --mode detached \
+  --surface rex \
+  --attach-timeout-seconds 60 \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume \
+  --arg '{session_id}' \
+  --arg --plugin-dir \
+  --arg /abs/path/to/agent-wake/packages/claude-code
+
+agent-wake scheduler start
+```
+
+Then schedule a closed-session reminder from inside your Claude Code chat:
+
+```text
+/agent-wake schedule --resume 4h Recheck deployment health
+```
+
+Close your tab when you're done. When the reminder fires, Agent Wake reopens your chat in a new terminal tab, hands off the wake as soon as the plugin attaches, delivers the reminder once, and leaves the tab open. **Boundary:** interactive sessions running with this plugin are protected by live `session_leases`; unmanaged Claude Code CLI processes launched without the plugin (or Claude Desktop Code sharing `~/.claude`) remain outside the managed ownership boundary.
 
 ## Surface-specific capabilities and limitations
 

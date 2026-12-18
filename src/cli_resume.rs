@@ -40,18 +40,24 @@ pub struct ResumeRegisterArgs {
     /// Exact absolute workspace directory path for this saved session.
     #[arg(long)]
     pub workspace: String,
-    /// Exact absolute session file/artifact path for this saved session.
-    #[arg(long)]
+    /// Exact absolute session file/artifact path for this saved session (optional for detached launchers that resume by {session_id}).
+    #[arg(long, default_value = "")]
     pub session_path: String,
     /// Canonical writable-history single-writer exclusion key.
     #[arg(long)]
     pub exclusion_key: String,
     /// Continuous single-writer exclusion mechanism (sqlite_delete_shared_exclusive or flock_continuous).
-    #[arg(long)]
+    #[arg(long, default_value = "sqlite_delete_shared_exclusive")]
     pub exclusion_mechanism: String,
     /// Optional explicit local launcher ID from config.json.
     #[arg(long)]
     pub launcher_id: Option<String>,
+    /// Optional opaque terminal surface hint kind (e.g. rex, tmux, zellij, ghostty).
+    #[arg(long)]
+    pub surface_kind: Option<String>,
+    /// Optional JSON object string containing opaque terminal surface hints.
+    #[arg(long)]
+    pub surface_context: Option<String>,
     /// Mark this session archived (refuses closed-session resume).
     #[arg(long)]
     pub archived: bool,
@@ -123,6 +129,26 @@ pub fn execute_resume_command(
     let now = Utc::now();
     match command {
         ResumeCommand::Register(a) => {
+            let surface_context = match a.surface_context {
+                Some(raw) => {
+                    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                        ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!("Invalid --surface-context JSON: {}", e),
+                        )
+                    })?;
+                    match parsed {
+                        serde_json::Value::Object(map) => Some(map),
+                        _ => {
+                            return Err(ApiError::new(
+                                ErrorCode::InvalidPayload,
+                                "Field --surface-context must be a JSON object.",
+                            ));
+                        }
+                    }
+                }
+                None => None,
+            };
             let req = ResumeRegisterRequest {
                 session_ref: SessionRef {
                     harness: a.harness,
@@ -135,16 +161,19 @@ pub fn execute_resume_command(
                 exclusion_key: a.exclusion_key,
                 exclusion_mechanism: ExclusionMechanism::from_str(&a.exclusion_mechanism)?,
                 launcher_id: a.launcher_id,
+                surface_kind: a.surface_kind,
+                surface_context,
                 archived: a.archived,
             };
             let resp = resume::resume_register(paths, caller, &req, now)?;
             let human = format!(
-                "Registered resumable session {}/{}/{} (consumer={}, mechanism={})\n",
+                "Registered resumable session {}/{}/{} (consumer={}, mechanism={}, surface={})\n",
                 resp.registration.session_ref.harness,
                 resp.registration.session_ref.host_profile,
                 resp.registration.session_ref.session_id,
                 resp.registration.consumer_id,
                 resp.registration.exclusion_mechanism,
+                resp.registration.surface_kind.as_deref().unwrap_or("-"),
             );
             Ok((to_json(&resp)?, human))
         }
@@ -179,7 +208,7 @@ pub fn execute_resume_command(
             );
             for reg in &resp.registrations {
                 human.push_str(&format!(
-                    "  {}/{}/{} consumer={} mechanism={} archived={} launcher={}\n",
+                    "  {}/{}/{} consumer={} mechanism={} archived={} launcher={} surface={}\n",
                     reg.session_ref.harness,
                     reg.session_ref.host_profile,
                     reg.session_ref.session_id,
@@ -187,6 +216,7 @@ pub fn execute_resume_command(
                     reg.exclusion_mechanism,
                     reg.archived,
                     reg.launcher_id.as_deref().unwrap_or("auto"),
+                    reg.surface_kind.as_deref().unwrap_or("-"),
                 ));
             }
             Ok((to_json(&resp)?, human))
@@ -263,15 +293,20 @@ pub fn execute_resume_command(
                 resp.results.len()
             );
             for r in &resp.results {
+                let target_id = r
+                    .attempt_id
+                    .as_deref()
+                    .or(r.launch_id.as_deref())
+                    .unwrap_or("-");
                 human.push_str(&format!(
-                    "  delivery=#{} occ={} session={}/{}/{} outcome={} attempt={} reason={}\n",
+                    "  delivery=#{} occ={} session={}/{}/{} outcome={} id={} reason={}\n",
                     r.delivery_id,
                     r.occurrence_id,
                     r.session_ref.harness,
                     r.session_ref.host_profile,
                     r.session_ref.session_id,
                     r.outcome,
-                    r.attempt_id.as_deref().unwrap_or("-"),
+                    target_id,
                     r.reason.as_deref().unwrap_or("-"),
                 ));
             }
