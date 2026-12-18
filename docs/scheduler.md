@@ -3,7 +3,7 @@
 **Status:** Frozen for AW-09 ([`rwjblue/agent-wake#19`](https://github.com/rwjblue/agent-wake/issues/19))  
 **Protocol contract:** [`docs/protocol.md`](protocol.md) §6.3
 
-Agent Wake executes durable one-shot reminders without keeping an AI agent, model turn, or shell command running while waiting. A reminder is persisted in SQLite (`schema_version: 2`, tables `timers` and `resume_grants`), the scheduling CLI exits immediately, and a single lightweight scheduler process per wake profile owns deadline evaluation.
+Agent Wake executes durable one-shot reminders without keeping an AI agent, model turn, or shell command running while waiting. A reminder is persisted in SQLite (tables `timers` and `resume_grants`, introduced in `schema_version: 2`; current store schema is `5`), the scheduling CLI exits immediately, and a single lightweight scheduler process per wake profile owns deadline evaluation and closed-session resume dispatch.
 
 ---
 
@@ -50,7 +50,8 @@ Deadlines are evaluated against UTC wall clock (`fire_at <= grace_until <= expir
 
 ## 3. Crash and Restart Recovery
 
-- **Clean shutdown (`SIGTERM` / `SIGINT` or `agent-wake scheduler stop`):** removes `scheduler.wake.sock`, writes `daemon-phase.json` with `phase: "offline"`, and releases `scheduler.lock`.
+- **Clean shutdown (`SIGTERM` / `SIGINT` or `agent-wake scheduler stop`):** cancels any in-flight supervised resume workers (signaling their process groups and reaping cleanly), joins active worker threads, removes `scheduler.wake.sock`, writes `daemon-phase.json` with `phase: "offline"`, and releases `scheduler.lock`.
+- **Closed-session resume dispatch & detached attach sweeps:** On each loop iteration, the resident scheduler dispatches eligible `resume_if_closed` deliveries on per-session background workers (one active worker per session, without blocking timer ticks) and sweeps expired detached interactive launches (`resume_detached_launches` past `attach_deadline_at`) to `timed_out`, leaving the underlying delivery unread in the inbox (`docs/protocol.md` §6.4). One-shot `agent-wake scheduler tick` also sweeps expired detached launches and expired `resume_grants`.
 - **Unclean crash (`SIGKILL`):** the OS kernel releases `scheduler.lock` immediately. Read-only `status`, `events snapshot`, and `scheduler status` cross-check `scheduler.lock` against `daemon-phase.json`, reporting `daemon_phase: "offline"` and `lock_held: false` even if `daemon-phase.json` was left behind.
 - **Restart recovery:** the next `agent-wake scheduler run` (or manual `agent-wake scheduler tick`) sweeps any timers that crossed `fire_at` or `expires_at` while down and never duplicates already-fired occurrences.
 - **Backup/restore safety:** restoring a backup rotates `store_incarnation_id` and revokes any active `resume_grants` so restored copies cannot replay stale closed-session resume grants. Any timer that was still `scheduled` in the restored snapshot will fire in the new incarnation with `resume_if_closed` downgraded to `wake_if_open` (`downgrade_reason: "resume_grant_revoked"`).

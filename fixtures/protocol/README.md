@@ -4,7 +4,7 @@ Machine-readable wire examples and end-to-end walkthrough traces for the Agent W
 
 ## Replayable v1 Wire Dialect
 
-Every fixture conforms to one uniform v1 wire dialect so AW-08 / AW-09 / AW-10 CI suites can replay them deterministically without guessing transport context:
+Every fixture conforms to one uniform v1 wire dialect so CI suites (`tests/fixture_replay.rs`) can replay them deterministically without guessing transport context:
 
 - **Control frames (`op: "hello"`):** carry `"control": 1` on both `request` and `response` (used on `transport: "rpc_socket"`).
 - **Direct CLI application frames (`transport: "cli_direct"`):** `request` carries `"protocol_version": 1`, `"op"`, and `"wake_profile"` (and omits `service_instance_id` because AW-08 requires no daemon); `response` carries `"protocol_version": 1` and `"ok": true | false`.
