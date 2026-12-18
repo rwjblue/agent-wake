@@ -88,7 +88,7 @@ agent-wake config set-resume-launcher pi-interactive \
   --arg "$EXT_PATH"
 ```
 
-When a due `--resume` reminder fires while the chat is closed, Agent Wake opens a new tab running that command, waits for Pi to attach, delivers only that reminder once, and leaves the tab open for you. (In detached mode, launcher `--env` values travel on command argv, so avoid putting secrets in `--env`.)
+When a due `--resume` reminder fires while the chat is closed, Agent Wake opens a new tab running that command, waits for Pi to attach, delivers that reminder (plus any same-session reminders that came due while the tab was opening) once, and leaves the tab open for you. (In detached mode, launcher `--env` values travel on command argv, so avoid putting secrets in `--env`.)
 
 ### Option B: Supervised Headless RPC (Single Turn, No Terminal Tab)
 

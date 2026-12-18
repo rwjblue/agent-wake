@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 import type { ParsedScheduleSpec, SessionRef } from "./guards.ts";
 
@@ -108,8 +108,75 @@ export interface TerminalSurfaceHint {
   surface_context: Record<string, string>;
 }
 
+export interface TmuxSessionIdentity {
+  session_id?: string;
+  session_name?: string;
+}
+
+export interface DetectTerminalSurfaceOptions {
+  resolveTmuxSession?: (params: {
+    socketPath?: string;
+    paneId?: string;
+    tmuxEnv: string;
+    env: NodeJS.ProcessEnv;
+  }) => TmuxSessionIdentity | undefined;
+}
+
+function queryTmuxSessionIdentity(params: {
+  socketPath?: string;
+  paneId?: string;
+  tmuxEnv: string;
+  env: NodeJS.ProcessEnv;
+}): TmuxSessionIdentity | undefined {
+  // Pass `-u` so UTF-8 session names survive cleanly even under a scrubbed C locale.
+  const args: string[] = ["-u"];
+  if (params.socketPath) {
+    args.push("-S", params.socketPath);
+  }
+  args.push("display-message", "-p");
+  if (params.paneId) {
+    args.push("-t", params.paneId);
+  }
+  // Use ASCII space (never \t, which tmux sanitizes to '_' in the C locale).
+  // tmux #{session_id} is always `$<digits>` so splitting on the first space
+  // preserves spaces inside #{session_name}.
+  args.push("#{session_id} #{session_name}");
+
+  const childEnv: NodeJS.ProcessEnv = {};
+  const pathVar = params.env.PATH ?? process.env.PATH;
+  if (pathVar) childEnv.PATH = pathVar;
+  const homeVar = params.env.HOME ?? process.env.HOME;
+  if (homeVar) childEnv.HOME = homeVar;
+  if (!params.paneId) {
+    childEnv.TMUX = params.tmuxEnv;
+  }
+
+  try {
+    const raw = execFileSync("tmux", args, {
+      cwd: "/",
+      env: childEnv,
+      encoding: "utf8",
+      timeout: 1_500,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const line = raw.replace(/\r?\n$/, "");
+    if (!line) return undefined;
+    const sep = line.indexOf(" ");
+    const sessionId = (sep >= 0 ? line.slice(0, sep) : line).trim();
+    const sessionName = (sep >= 0 ? line.slice(sep + 1) : "").trim();
+    if (!sessionId && !sessionName) return undefined;
+    return {
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(sessionName ? { session_name: sessionName } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export function detectTerminalSurface(
   env: NodeJS.ProcessEnv = process.env,
+  options?: DetectTerminalSurfaceOptions,
 ): TerminalSurfaceHint | undefined {
   const rexSession = env.REX_SESSION?.trim();
   const rexBlock = env.REX_BLOCK?.trim();
@@ -125,12 +192,15 @@ export function detectTerminalSurface(
   const tmux = env.TMUX?.trim();
   if (tmux) {
     const ctx: Record<string, string> = {};
-    const socketPath = tmux.split(",")[0]?.trim();
-    if (socketPath && socketPath.startsWith("/")) ctx.socket_path = socketPath;
-    const tmuxPane = env.TMUX_PANE?.trim();
+    const rawSocket = tmux.split(",")[0]?.trim();
+    const socketPath = rawSocket && rawSocket.startsWith("/") ? rawSocket : undefined;
+    if (socketPath) ctx.socket_path = socketPath;
+    const tmuxPane = env.TMUX_PANE?.trim() || undefined;
     if (tmuxPane) ctx.pane_id = tmuxPane;
-    const tmuxSession = env.TMUX_SESSION?.trim();
-    if (tmuxSession) ctx.session_name = tmuxSession;
+    const resolver = options?.resolveTmuxSession ?? queryTmuxSessionIdentity;
+    const resolved = resolver({ socketPath, paneId: tmuxPane, tmuxEnv: tmux, env });
+    if (resolved?.session_id) ctx.session_id = resolved.session_id;
+    if (resolved?.session_name) ctx.session_name = resolved.session_name;
     return { surface_kind: "tmux", surface_context: ctx };
   }
 

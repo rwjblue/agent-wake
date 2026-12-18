@@ -248,6 +248,14 @@ fn detached_interactive_end_to_end_reopen_single_delivery_stays_open() {
     // Verify custom surface received exact JSON v1 payload without shell interpolation.
     let payload: Value = serde_json::from_str(&fs::read_to_string(&payload_file).unwrap()).unwrap();
     assert_eq!(payload["protocol_version"], 1);
+    assert_eq!(payload["delivery_id"], trigger_delivery_id);
+    assert!(
+        payload["occurrence_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("occ_")),
+        "expected occurrence_id in custom surface JSON payload, got: {:?}",
+        payload
+    );
     assert_eq!(payload["surface_kind"], "custom");
     assert_eq!(payload["cwd"], workspace.to_string_lossy().to_string());
     assert_eq!(
@@ -267,7 +275,7 @@ fn detached_interactive_end_to_end_reopen_single_delivery_stays_open() {
     assert_eq!(fs::read_to_string(&args_file).unwrap().trim(), "--new-tab");
 
     // Second run AND a second due timer MUST NOT spawn a duplicate tab while awaiting attach!
-    let _second_delivery_id = schedule_and_fire_due_resume_timer(
+    let second_delivery_id = schedule_and_fire_due_resume_timer(
         &paths,
         &op,
         &session_ref,
@@ -359,11 +367,11 @@ fn detached_interactive_end_to_end_reopen_single_delivery_stays_open() {
     .unwrap();
     assert_eq!(
         attach.detached_resume_delivery_ids,
-        Some(vec![trigger_delivery_id]),
-        "session.attach must hand off ONLY the triggering detached resume delivery"
+        Some(vec![trigger_delivery_id, second_delivery_id]),
+        "session.attach must hand off both the triggering delivery and deferred same-session resume_if_closed deliveries (without older backlog)"
     );
 
-    // Normal live wake.claim claims ONLY the triggering delivery (not the older unread backlog).
+    // Normal live wake.claim claims ONLY the handed-off resume deliveries (not the older unread backlog).
     let claim = wake::wake_claim(
         &paths,
         &op,
@@ -385,7 +393,10 @@ fn detached_interactive_end_to_end_reopen_single_delivery_stays_open() {
         claim.claimed,
         "expected reopened live session to claim wake"
     );
-    assert_eq!(claim.delivery_ids, vec![trigger_delivery_id]);
+    assert_eq!(
+        claim.delivery_ids,
+        vec![trigger_delivery_id, second_delivery_id]
+    );
     assert!(!claim.delivery_ids.contains(&backlog_delivery_id));
 
     // Mark dispatching, confirm, and settle the wake turn cleanly while keeping the session open (no detach!).
@@ -1025,7 +1036,7 @@ fn first_party_surfaces_rex_tmux_zellij_ghostty_cli_integration() {
     let res = run_cli_ok(tmp.path(), &["resume", "run"]);
     assert_eq!(res["results"][0]["outcome"], "detached_launched");
     let tmux_calls = fs::read_to_string(&tmux_log).unwrap();
-    assert!(tmux_calls.contains("[-S] [/tmp/tmux-1000/default] [new-window] [-t] [dev:]"));
+    assert!(tmux_calls.contains("[-S] [/tmp/tmux-1000/default] [new-window] [-t] [=dev:]"));
     assert!(tmux_calls.contains(&format!("[-c] [{}]", workspace.display())));
     assert!(tmux_calls.contains("[--resume] [s-tmux]"));
 
@@ -1389,4 +1400,1171 @@ fn detached_spawn_duration_longer_than_attach_timeout_still_hands_off() {
         .as_ref()
         .unwrap();
     assert_eq!(dl.state, "attached");
+    assert!(
+        run.results[0].attach_deadline_at.is_none(),
+        "fast attach during spawning must not return a stale pending attach_deadline_at"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_multi_delivery_handoff_delivers_all_deferred_reminders_without_second_tab() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let workspace = tmp.path().join("ws-multi");
+    fs::create_dir_all(&workspace).unwrap();
+    let fake_agent = tmp.path().join("fake-agent");
+    write_executable_script(&fake_agent, "#!/bin/sh\nexit 0\n");
+
+    let count_file = tmp.path().join("multi-launch-count.txt");
+    let surface_shim = tmp.path().join("multi-surface.sh");
+    write_executable_script(
+        &surface_shim,
+        &format!(
+            "#!/bin/sh\nset -eu\ncat > /dev/null\nprintf '1\\n' >> \"{count}\"\nexit 0\n",
+            count = count_file.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Custom,
+            Some(&surface_shim),
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let session_ref = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-multi-handoff".to_string(),
+    };
+    let consumer_id = "claude-code:sess-multi-handoff";
+
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: session_ref.clone(),
+            consumer_id: consumer_id.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-multi-handoff".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("custom".to_string()),
+            surface_context: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+
+    // Seed older unread inbox_only backlog that must NOT be handed off.
+    let backlog = run_cli_ok(
+        tmp.path(),
+        &[
+            "events",
+            "publish",
+            "--consumer",
+            consumer_id,
+            "--idempotency-key",
+            "multi-backlog-1",
+            "--occurred-at",
+            "2026-01-01T00:00:00Z",
+            "--subject-ref",
+            "backlog/older",
+            "--kind",
+            "note",
+            "--summary",
+            "Older passive backlog",
+            "--policy",
+            "inbox_only",
+        ],
+    );
+    let backlog_id = backlog["delivery_id"].as_u64().unwrap();
+
+    // Fire reminder #1 and launch the detached tab.
+    let d1 = schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-multi-1",
+        "First resume reminder",
+        now,
+    );
+    let t1 = now + Duration::seconds(2);
+    let run1 = run_pending_resumes(&paths, &op, &ResumeRunOptions::default(), t1).unwrap();
+    assert_eq!(run1.results.len(), 1);
+    assert_eq!(run1.results[0].outcome, "detached_launched");
+
+    // While the launch is in flight, fire reminders #2 and #3 for the same session.
+    let d2 = schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-multi-2",
+        "Second resume reminder during launch",
+        t1,
+    );
+    let d3 = schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-multi-3",
+        "Third resume reminder during launch",
+        t1 + Duration::seconds(1),
+    );
+
+    let t2 = t1 + Duration::seconds(3);
+    let run2 = run_pending_resumes(&paths, &op, &ResumeRunOptions::default(), t2).unwrap();
+    assert_eq!(run2.results.len(), 2);
+    assert!(
+        run2.results
+            .iter()
+            .all(|r| r.outcome == "deferred_launch_in_flight")
+    );
+
+    // Reopened tab attaches once and receives ALL three resume deliveries (excluding older backlog).
+    let t_attach = t2 + Duration::seconds(1);
+    let attach = wake::session_attach(
+        &paths,
+        &op,
+        &SessionAttachRequest {
+            session_ref: session_ref.clone(),
+            consumer_ids: vec![consumer_id.to_string()],
+            attach_mode: AttachMode::OrdinaryReopen,
+            continuity_token: None,
+            handoff_token: None,
+            expected_store_incarnation_id: None,
+            surface_mode: "interactive_tui".to_string(),
+            surface_visibility: SurfaceVisibility::ActiveView,
+            capabilities: Capabilities {
+                pull: true,
+                notify_passive: true,
+                notify_next_turn: false,
+                same_chat_wake: true,
+                closed_session_resume: false,
+                draft_detection: true,
+                confirmation_threshold: ObservedEvidence::HostTurnStarted,
+            },
+            local_readiness: LocalReadiness::Ready,
+            guard_reason: None,
+            lease_ttl_seconds: Some(60),
+        },
+        t_attach,
+    )
+    .unwrap();
+    assert_eq!(attach.detached_resume_delivery_ids, Some(vec![d1, d2, d3]));
+    assert_eq!(attach.baselines[consumer_id].new_unread_count, 3);
+
+    // One coalesced wake.claim covers all three deliveries and skips older backlog.
+    let claim = wake::wake_claim(
+        &paths,
+        &op,
+        &WakeClaimRequest {
+            expected_store_incarnation_id: attach.store_incarnation_id.clone(),
+            attachment_id: attach.attachment_id.clone(),
+            binding_revision: attach.binding_revision,
+            owner_epoch: attach.owner_epoch,
+            consumer_id: consumer_id.to_string(),
+            occurrence_id: None,
+            local_readiness: Some(LocalReadiness::Ready),
+            guard_reason: None,
+            claim_ttl_seconds: Some(30),
+        },
+        t_attach,
+    )
+    .unwrap();
+    assert!(claim.claimed);
+    assert_eq!(claim.delivery_ids, vec![d1, d2, d3]);
+    assert!(!claim.delivery_ids.contains(&backlog_id));
+
+    let attempt_id = claim.attempt_id.unwrap();
+    wake::wake_mark_dispatching(
+        &paths,
+        &op,
+        &WakeMarkDispatchingRequest {
+            expected_store_incarnation_id: attach.store_incarnation_id.clone(),
+            attempt_id: attempt_id.clone(),
+            attachment_id: attach.attachment_id.clone(),
+            binding_revision: attach.binding_revision,
+            owner_epoch: attach.owner_epoch,
+        },
+        t_attach,
+    )
+    .unwrap();
+    wake::wake_confirm(
+        &paths,
+        &op,
+        &WakeConfirmRequest {
+            expected_store_incarnation_id: attach.store_incarnation_id.clone(),
+            attempt_id: attempt_id.clone(),
+            attachment_id: attach.attachment_id.clone(),
+            binding_revision: attach.binding_revision,
+            owner_epoch: attach.owner_epoch,
+            observed_evidence: ObservedEvidence::HostTurnStarted,
+            correlation: ConfirmationCorrelation {
+                session_id: session_ref.session_id.clone(),
+                wake_nonce: claim.wake_nonce,
+                host_turn_id: Some("turn-multi".to_string()),
+            },
+        },
+        t_attach,
+    )
+    .unwrap();
+    wake::wake_turn_settled(
+        &paths,
+        &op,
+        &WakeTurnSettledRequest {
+            expected_store_incarnation_id: attach.store_incarnation_id.clone(),
+            attempt_id,
+            attachment_id: attach.attachment_id.clone(),
+            binding_revision: attach.binding_revision,
+            owner_epoch: attach.owner_epoch,
+            turn_outcome: TurnOutcome::Completed,
+            reason: Some("completed".to_string()),
+        },
+        t_attach,
+    )
+    .unwrap();
+
+    // User closes the reopened tab; no lingering active grants or pending candidates may open a second tab.
+    wake::session_detach(
+        &paths,
+        &op,
+        &agent_wake::model::SessionDetachRequest {
+            expected_store_incarnation_id: attach.store_incarnation_id,
+            attachment_id: attach.attachment_id,
+            binding_revision: attach.binding_revision,
+            owner_epoch: attach.owner_epoch,
+            reason: Some("user_closed_tab".to_string()),
+        },
+        t_attach + Duration::seconds(2),
+    )
+    .unwrap();
+
+    let pending_after_close = resume_pending(&paths, &op, t_attach + Duration::seconds(3)).unwrap();
+    assert!(
+        pending_after_close.candidates.is_empty(),
+        "no deferred resume candidates should remain after handoff, got: {:?}",
+        pending_after_close.candidates
+    );
+    let run_after_close = run_pending_resumes(
+        &paths,
+        &op,
+        &ResumeRunOptions::default(),
+        t_attach + Duration::seconds(3),
+    )
+    .unwrap();
+    assert!(run_after_close.results.is_empty());
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        1,
+        "closing the reopened tab must not spawn a second tab"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_custom_wrapper_backgrounded_descendant_survives_resume_run_exit() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let workspace = tmp.path().join("ws-sigpipe");
+    fs::create_dir_all(&workspace).unwrap();
+    let fake_agent = tmp.path().join("fake-agent");
+    write_executable_script(&fake_agent, "#!/bin/sh\nexit 0\n");
+
+    let marker = tmp.path().join("bg-survived.txt");
+    let surface_shim = tmp.path().join("bg-wrapper.sh");
+    // Background a subshell that sleeps past `agent-wake resume run` exit, writes to both
+    // inherited stdout and stderr, and only writes the marker if both writes succeeded.
+    write_executable_script(
+        &surface_shim,
+        &format!(
+            "#!/bin/sh\n\
+             cat > /dev/null\n\
+             (\n\
+               sleep 0.4\n\
+               printf 'late-stdout-after-cli-exit\\n'\n\
+               rc1=$?\n\
+               printf 'late-stderr-after-cli-exit\\n' >&2\n\
+               rc2=$?\n\
+               printf 'out=%d err=%d\\n' \"$rc1\" \"$rc2\" > \"{marker}\"\n\
+             ) &\n\
+             exit 0\n",
+            marker = marker.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Custom,
+            Some(&surface_shim),
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let session_ref = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-sigpipe".to_string(),
+    };
+    let consumer_id = "claude-code:sess-sigpipe";
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: session_ref.clone(),
+            consumer_id: consumer_id.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-sigpipe".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("custom".to_string()),
+            surface_context: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-sigpipe",
+        "Check SIGPIPE survival",
+        now,
+    );
+
+    // Run `agent-wake resume run` as a separate CLI process that exits immediately after exit 0.
+    let started = std::time::Instant::now();
+    let res = run_cli_ok(tmp.path(), &["resume", "run"]);
+    assert_eq!(res["results"][0]["outcome"], "detached_launched");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "resume run should exit promptly without waiting on backgrounded descendant"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap_or_default().trim(),
+        "out=0 err=0",
+        "backgrounded custom wrapper descendant must survive stdout/stderr writes after agent-wake resume run exits"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_surface_scrubs_ambient_multiplexer_env_vars() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let workspace = tmp.path().join("ws-env");
+    fs::create_dir_all(&workspace).unwrap();
+    let fake_agent = tmp.path().join("fake-agent");
+    write_executable_script(&fake_agent, "#!/bin/sh\nexit 0\n");
+
+    let env_dump = tmp.path().join("surface-env.txt");
+    let surface_shim = tmp.path().join("dump-env.sh");
+    write_executable_script(
+        &surface_shim,
+        &format!(
+            "#!/bin/sh\n\
+             cat > /dev/null\n\
+             printf 'TMUX=%s\\nTMUX_PANE=%s\\nZELLIJ=%s\\nZELLIJ_SESSION_NAME=%s\\nREX_SESSION=%s\\nREX_SERVER=%s\\n' \\\n\
+               \"${{TMUX:-}}\" \"${{TMUX_PANE:-}}\" \"${{ZELLIJ:-}}\" \"${{ZELLIJ_SESSION_NAME:-}}\" \"${{REX_SESSION:-}}\" \"${{REX_SERVER:-}}\" > \"{dump}\"\n\
+             exit 0\n",
+            dump = env_dump.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Custom,
+            Some(&surface_shim),
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let session_ref = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-env-scrub".to_string(),
+    };
+    let consumer_id = "claude-code:sess-env-scrub";
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: session_ref.clone(),
+            consumer_id: consumer_id.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-env-scrub".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("custom".to_string()),
+            surface_context: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-env-scrub",
+        "Verify ambient env scrubbing",
+        now,
+    );
+
+    let out = Command::new(bin())
+        .arg("--json")
+        .arg("--state-dir")
+        .arg(tmp.path())
+        .args(["resume", "run"])
+        .env("TMUX", "/tmp/daemon-tmux,1,0")
+        .env("TMUX_PANE", "%9")
+        .env("ZELLIJ", "0")
+        .env("ZELLIJ_SESSION_NAME", "daemon-zellij")
+        .env("REX_SESSION", "daemon-rex")
+        .env("REX_SERVER", "unix:///tmp/daemon-rex.sock")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "resume run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dumped = fs::read_to_string(&env_dump).unwrap();
+    assert_eq!(
+        dumped, "TMUX=\nTMUX_PANE=\nZELLIJ=\nZELLIJ_SESSION_NAME=\nREX_SESSION=\nREX_SERVER=\n",
+        "ambient multiplexer env vars must be scrubbed before invoking surface clients"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_real_tmux_closed_pane_reopens_in_original_session() {
+    let tmux_available = Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !tmux_available {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("tmux.sock");
+    let workspace = tmp.path().join("ws-tmux");
+    fs::create_dir_all(&workspace).unwrap();
+
+    // Ensure the disposable tmux server is always torn down even on panic.
+    struct TmuxServerGuard(std::path::PathBuf);
+    impl Drop for TmuxServerGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .args(["-S", &self.0.to_string_lossy(), "kill-server"])
+                .output();
+        }
+    }
+    let _tmux_guard = TmuxServerGuard(socket.clone());
+
+    let run_tmux = |args: &[&str]| -> String {
+        let out = Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .arg("-S")
+            .arg(&socket)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tmux {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Create "work" with two windows, then a newer active session "other".
+    run_tmux(&["new-session", "-d", "-s", "work", "-n", "keep", "sleep 60"]);
+    run_tmux(&["new-window", "-t", "work:", "-n", "chat", "sleep 60"]);
+    let chat_pane = run_tmux(&["list-panes", "-t", "work:chat", "-F", "#{pane_id}"]);
+    let captured = run_tmux(&[
+        "display-message",
+        "-p",
+        "-t",
+        &chat_pane,
+        "#{session_id} #{session_name}",
+    ]);
+    let (session_id, session_name) = captured.split_once(' ').unwrap();
+    assert_eq!(session_name, "work");
+    run_tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "other",
+        "-n",
+        "distractor",
+        "sleep 60",
+    ]);
+
+    // Register session with the captured tmux session_id + session_name + pane_id, then CLOSE the pane!
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let marker = tmp.path().join("reopened-pane.txt");
+    let fake_agent = tmp.path().join("fake-tmux-agent");
+    write_executable_script(
+        &fake_agent,
+        &format!(
+            "#!/bin/sh\n\
+             SESS=\"$(tmux -S '{sock}' display-message -p -t \"$TMUX_PANE\" '#{{session_name}}')\"\n\
+             printf '%s|%s\\n' \"$SESS\" \"$*\" > '{marker}'\n\
+             sleep 5\n",
+            sock = socket.display(),
+            marker = marker.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Tmux,
+            None,
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let session_ref = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-tmux-closed-pane".to_string(),
+    };
+    let consumer_id = "claude-code:sess-tmux-closed-pane";
+    let mut ctx = Map::new();
+    ctx.insert("socket_path".into(), json!(socket.to_string_lossy()));
+    ctx.insert("pane_id".into(), json!(chat_pane));
+    ctx.insert("session_id".into(), json!(session_id));
+    ctx.insert("session_name".into(), json!(session_name));
+
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: session_ref.clone(),
+            consumer_id: consumer_id.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-tmux-closed-pane".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("tmux".to_string()),
+            surface_context: Some(ctx),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+
+    // Kill the original pane so it is genuinely closed.
+    run_tmux(&["kill-pane", "-t", &chat_pane]);
+
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-tmux-closed",
+        "Reopen in work session",
+        now,
+    );
+
+    let res = run_cli_ok(tmp.path(), &["resume", "run"]);
+    assert_eq!(res["results"][0]["outcome"], "detached_launched");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap_or_default().trim(),
+        "work|--resume sess-tmux-closed-pane",
+        "closed tmux pane must reopen in its originally captured 'work' session, not 'other'"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_real_tmux_restarted_server_reused_id_and_exact_name_matching() {
+    let tmux_available = Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !tmux_available {
+        eprintln!("skipping real tmux test: tmux not available on PATH");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let socket = tmp.path().join("tmux-restart.sock");
+    let workspace = tmp.path().join("ws-tmux-restart");
+    fs::create_dir_all(&workspace).unwrap();
+
+    struct TmuxServerGuard(std::path::PathBuf);
+    impl Drop for TmuxServerGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .args(["-S", &self.0.to_string_lossy(), "kill-server"])
+                .output();
+        }
+    }
+    let _tmux_guard = TmuxServerGuard(socket.clone());
+
+    let run_tmux = |args: &[&str]| -> String {
+        let out = Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .arg("-u")
+            .arg("-S")
+            .arg(&socket)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tmux {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Simulate a restarted tmux server where `$0` now belongs to `other`, while `work` is `$1`.
+    run_tmux(&["new-session", "-d", "-s", "other", "-n", "keep", "sleep 60"]);
+    run_tmux(&["new-session", "-d", "-s", "work", "-n", "keep", "sleep 60"]);
+    run_tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "workshop",
+        "-n",
+        "keep",
+        "sleep 60",
+    ]);
+
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let marker = tmp.path().join("restarted-target.txt");
+    let fake_agent = tmp.path().join("fake-tmux-agent-2");
+    write_executable_script(
+        &fake_agent,
+        &format!(
+            "#!/bin/sh\n\
+             SESS=\"$(tmux -u -S '{sock}' display-message -p -t \"$TMUX_PANE\" '#{{session_name}}')\"\n\
+             printf '%s\\n' \"$SESS\" > '{marker}'\n\
+             sleep 5\n",
+            sock = socket.display(),
+            marker = marker.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Tmux,
+            None,
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    // Case A: captured `$0` + `work`, but `$0` was reused for `other` after restart -> must land in `work`.
+    let sr_a = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-tmux-reused-id".to_string(),
+    };
+    let consumer_a = "claude-code:sess-tmux-reused-id";
+    let mut ctx_a = Map::new();
+    ctx_a.insert("socket_path".into(), json!(socket.to_string_lossy()));
+    ctx_a.insert("session_id".into(), json!("$0"));
+    ctx_a.insert("session_name".into(), json!("work"));
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr_a.clone(),
+            consumer_id: consumer_a.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-tmux-reused-id".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("tmux".to_string()),
+            surface_context: Some(ctx_a),
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &sr_a,
+        consumer_a,
+        "req-tmux-reused-id",
+        "Must not reopen in reused $0 (other)",
+        now,
+    );
+    let res_a = run_cli_ok(tmp.path(), &["resume", "run"]);
+    assert_eq!(res_a["results"][0]["outcome"], "detached_launched");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap_or_default().trim(),
+        "work",
+        "reused $0 (now 'other') must fall back to exact session_name 'work'"
+    );
+
+    // Case B: kill `work` while `workshop` remains, and make `other` the most recent session.
+    // Exact `=work:` must NOT prefix-match `workshop`.
+    let _ = fs::remove_file(&marker);
+    run_tmux(&["kill-session", "-t", "=work"]);
+    run_tmux(&[
+        "new-session",
+        "-d",
+        "-s",
+        "zzz-recent",
+        "-n",
+        "keep",
+        "sleep 60",
+    ]);
+
+    let sr_b = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-tmux-exact-name".to_string(),
+    };
+    let consumer_b = "claude-code:sess-tmux-exact-name";
+    let mut ctx_b = Map::new();
+    ctx_b.insert("socket_path".into(), json!(socket.to_string_lossy()));
+    ctx_b.insert("session_name".into(), json!("work"));
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: sr_b.clone(),
+            consumer_id: consumer_b.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-tmux-exact-name".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("tmux".to_string()),
+            surface_context: Some(ctx_b),
+            archived: false,
+        },
+        now + Duration::seconds(1),
+    )
+    .unwrap();
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &sr_b,
+        consumer_b,
+        "req-tmux-exact-name",
+        "Must not prefix-match workshop",
+        now + Duration::seconds(1),
+    );
+    let res_b = run_cli_ok(tmp.path(), &["resume", "run"]);
+    assert_eq!(res_b["results"][0]["outcome"], "detached_launched");
+    let deadline_b = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() && std::time::Instant::now() < deadline_b {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_ne!(
+        fs::read_to_string(&marker).unwrap_or_default().trim(),
+        "workshop",
+        "exact =work: target must not prefix-match 'workshop' when 'work' is gone"
+    );
+}
+
+#[test]
+fn schema_v4_to_v5_migration_preserves_existing_v4_rows() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    let init = store::init_store(&paths, now).unwrap();
+    let v4_inc = init.store_incarnation_id;
+
+    let workspace = tmp.path().join("v4-ws");
+    fs::create_dir_all(&workspace).unwrap();
+    let session_file = tmp.path().join("v4-session.jsonl");
+    fs::write(&session_file, "{}\n").unwrap();
+
+    let v4_sr = SessionRef {
+        harness: "pi".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-v4-legacy".to_string(),
+    };
+    let v4_consumer = "pi:sess-v4-legacy";
+
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: v4_sr.clone(),
+            consumer_id: v4_consumer.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: session_file.to_string_lossy().to_string(),
+            exclusion_key: "pi:default:sess-v4-legacy".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: Some("pi-supervised".to_string()),
+            surface_kind: None,
+            surface_context: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+
+    let _v4_deliv = schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &v4_sr,
+        v4_consumer,
+        "req-v4-legacy",
+        "Legacy v4 reminder",
+        now,
+    );
+
+    // Downgrade the store cleanly to authentic schema v4 (no surface_kind/surface_context_json,
+    // no resume_detached_launches table, plus a seeded v4 resume_launch_log row).
+    {
+        let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+        conn.execute_batch(
+            "
+            INSERT INTO resume_launch_log
+                (launch_id, launcher_id, attempt_id, occurrence_id, harness, host_profile, session_id,
+                 launched_at, launched_at_unix_ms, outcome, finished_at)
+            VALUES
+                ('rlaunch_v4_seed', 'pi-supervised', 'attm_v4_seed', 'occ_v4_seed', 'pi', 'default',
+                 'sess-v4-legacy', '2026-01-01T00:00:00Z', 1767225600000, 'launched_confirmed',
+                 '2026-01-01T00:00:05Z');
+
+            DROP TABLE resume_detached_launches;
+            ALTER TABLE session_registrations RENAME TO session_registrations_v5;
+            CREATE TABLE session_registrations (
+                harness TEXT NOT NULL,
+                host_profile TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                consumer_id TEXT NOT NULL,
+                workspace_path TEXT NOT NULL,
+                session_path TEXT NOT NULL,
+                exclusion_key TEXT NOT NULL,
+                exclusion_mechanism TEXT NOT NULL,
+                launcher_id TEXT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (harness, host_profile, session_id)
+            );
+            INSERT INTO session_registrations
+                (harness, host_profile, session_id, consumer_id, workspace_path, session_path,
+                 exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at)
+            SELECT harness, host_profile, session_id, consumer_id, workspace_path, session_path,
+                   exclusion_key, exclusion_mechanism, launcher_id, archived, created_at, updated_at
+            FROM session_registrations_v5;
+            DROP TABLE session_registrations_v5;
+
+            UPDATE store_meta SET schema_version = 4 WHERE singleton = 1;
+            PRAGMA user_version = 4;
+            ",
+        )
+        .unwrap();
+    }
+
+    // 1. Read-only queries succeed on v4 without mutating schema_version.
+    let st_v4 = store::status(&paths, &op).unwrap();
+    assert_eq!(st_v4.schema_version, Some(Some(4)));
+    assert_eq!(st_v4.store_incarnation_id, Some(Some(v4_inc.clone())));
+
+    let list_v4 = resume_list(&paths, &op, None, None).unwrap();
+    assert_eq!(list_v4.registrations.len(), 1);
+    assert_eq!(list_v4.registrations[0].session_ref, v4_sr);
+    assert_eq!(
+        list_v4.registrations[0].launcher_id.as_deref(),
+        Some("pi-supervised")
+    );
+    assert_eq!(list_v4.registrations[0].surface_kind, None);
+    assert_eq!(list_v4.registrations[0].surface_context, None);
+
+    let pending_v4 = resume_pending(&paths, &op, now + Duration::seconds(2)).unwrap();
+    assert_eq!(pending_v4.candidates.len(), 1);
+
+    let diag_v4 = wake::wake_diagnostics(&paths, &op, &DiagnosticsQuery::default(), now).unwrap();
+    assert_eq!(diag_v4.store_incarnation_id, Some(Some(v4_inc.clone())));
+
+    let uv_after_ro: i64 = rusqlite::Connection::open(&paths.db_path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        uv_after_ro, 4,
+        "read-only queries must not migrate v4 -> v5"
+    );
+
+    // 2. Write with mismatched store_incarnation_id fails closed and leaves v4 untouched.
+    let bad_err = agent_wake::resume::resume_unregister(
+        &paths,
+        &op,
+        &agent_wake::model::ResumeUnregisterRequest {
+            expected_store_incarnation_id: "01940000-0000-7000-8000-999999999999".to_string(),
+            session_ref: v4_sr.clone(),
+            archive_only: true,
+        },
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(
+        bad_err.code,
+        agent_wake::error::ErrorCode::StoreIdentityMismatch
+    );
+    let uv_after_bad: i64 = rusqlite::Connection::open(&paths.db_path)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(uv_after_bad, 4);
+
+    // 3. First valid write auto-migrates cleanly to v5 and preserves all v4 rows.
+    let new_sr = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-v5-new".to_string(),
+    };
+    let mut new_ctx = Map::new();
+    new_ctx.insert("session_id".into(), json!("$0"));
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: new_sr.clone(),
+            consumer_id: "claude-code:sess-v5-new".to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-v5-new".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("tmux".to_string()),
+            surface_context: Some(new_ctx),
+            archived: false,
+        },
+        now + Duration::seconds(5),
+    )
+    .unwrap();
+
+    let st_v5 = store::status(&paths, &op).unwrap();
+    assert_eq!(
+        st_v5.schema_version,
+        Some(Some(agent_wake::model::SCHEMA_VERSION))
+    );
+    assert_eq!(st_v5.store_incarnation_id, Some(Some(v4_inc)));
+
+    let list_v5 = resume_list(&paths, &op, None, None).unwrap();
+    assert_eq!(list_v5.registrations.len(), 2);
+    let preserved = list_v5
+        .registrations
+        .iter()
+        .find(|r| r.session_ref == v4_sr)
+        .expect("v4 session_registrations row must be preserved");
+    assert_eq!(preserved.launcher_id.as_deref(), Some("pi-supervised"));
+    assert_eq!(preserved.surface_kind, None);
+    assert_eq!(preserved.surface_context, None);
+
+    let conn = rusqlite::Connection::open(&paths.db_path).unwrap();
+    let log_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resume_launch_log WHERE launch_id = 'rlaunch_v4_seed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        log_count, 1,
+        "existing v4 resume_launch_log row must survive migration"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_concurrent_threads_spawn_single_surface_launch() {
+    let tmp = TempDir::new().unwrap();
+    let paths = ProfilePaths::resolve(Some(tmp.path()), "default").unwrap();
+    let op = CallerContext::local_operator(None).unwrap();
+    let now = Utc::now();
+    store::init_store(&paths, now).unwrap();
+
+    let workspace = tmp.path().join("ws-race");
+    fs::create_dir_all(&workspace).unwrap();
+    let fake_agent = tmp.path().join("fake-agent");
+    write_executable_script(&fake_agent, "#!/bin/sh\nexit 0\n");
+
+    let count_file = tmp.path().join("race-count.txt");
+    let surface_shim = tmp.path().join("race-surface.sh");
+    write_executable_script(
+        &surface_shim,
+        &format!(
+            "#!/bin/sh\nset -eu\ncat > /dev/null\nsleep 0.08\nprintf '1\\n' >> \"{count}\"\nexit 0\n",
+            count = count_file.display()
+        ),
+    );
+
+    let mut cfg = ProfileConfig::load_optional(&paths.config_path).unwrap();
+    cfg.resume_launchers.insert(
+        "claude-code".to_string(),
+        make_detached_launcher(
+            "claude-code",
+            TerminalSurfaceKind::Custom,
+            Some(&surface_shim),
+            Vec::new(),
+            &fake_agent,
+            vec!["--resume".to_string(), "{session_id}".to_string()],
+            60,
+        ),
+    );
+    cfg.save_private(&paths).unwrap();
+
+    let session_ref = SessionRef {
+        harness: "claude-code".to_string(),
+        host_profile: "default".to_string(),
+        session_id: "sess-concurrent".to_string(),
+    };
+    let consumer_id = "claude-code:sess-concurrent";
+    resume_register(
+        &paths,
+        &op,
+        &ResumeRegisterRequest {
+            session_ref: session_ref.clone(),
+            consumer_id: consumer_id.to_string(),
+            workspace_path: workspace.to_string_lossy().to_string(),
+            session_path: String::new(),
+            exclusion_key: "claude-code:default:sess-concurrent".to_string(),
+            exclusion_mechanism: ExclusionMechanism::SqliteDeleteSharedExclusive,
+            launcher_id: None,
+            surface_kind: Some("custom".to_string()),
+            surface_context: None,
+            archived: false,
+        },
+        now,
+    )
+    .unwrap();
+    schedule_and_fire_due_resume_timer(
+        &paths,
+        &op,
+        &session_ref,
+        consumer_id,
+        "req-concurrent",
+        "Concurrent launch race",
+        now,
+    );
+
+    let barrier = std::sync::Barrier::new(4);
+    let t_run = now + Duration::seconds(2);
+    let outcomes: Vec<Vec<String>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(s.spawn(|| {
+                barrier.wait();
+                let res =
+                    run_pending_resumes(&paths, &op, &ResumeRunOptions::default(), t_run).unwrap();
+                res.results.into_iter().map(|r| r.outcome).collect()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let launched = outcomes
+        .iter()
+        .flatten()
+        .filter(|o| o.as_str() == "detached_launched")
+        .count();
+    assert_eq!(
+        launched, 1,
+        "expected exactly 1 detached_launched across 4 threads, got: {:?}",
+        outcomes
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        1,
+        "surface executable must be invoked exactly once across concurrent threads"
+    );
 }

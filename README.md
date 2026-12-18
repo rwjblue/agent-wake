@@ -41,7 +41,7 @@ Agent Wake stores events and one-shot reminders in a private local SQLite databa
 
 ## Choose Your Setup
 
-Install `agent-wake` onto your `PATH` from this checkout with `cargo install --locked --path .` (or run `cargo build --locked` and point `AGENT_WAKE_BIN` at `./target/debug/agent-wake`):
+Install `agent-wake` onto your `PATH` from this checkout with `cargo install --locked --path .` (or run `cargo build --locked` and point `AGENT_WAKE_BIN` at `"$PWD/target/debug/agent-wake"`):
 
 - **Using Pi:** Install [`@rwjblue/pi-agent-wake`](packages/pi/README.md) for session-scoped tools (`agent_wake_*`), `/agent-wake` commands, live idle wakes, and closed-session resume.
 - **Using Claude Code CLI:** Load the [native Claude Code plugin](packages/claude-code/README.md) for `mcp__agent-wake__*` tools, `/agent-wake` commands, live idle wakes, and detached closed-tab resume.
@@ -151,7 +151,7 @@ Choose between two launcher modes:
 
 | Mode | Best For | How It Works |
 | --- | --- | --- |
-| **`detached` (interactive tab)** | Everyday terminal workflows | Opens a new tab or window via a terminal surface adapter (`rex`, `tmux`, `zellij`, `ghostty`, or `custom`), waits for the reopened chat to attach, delivers only the triggering reminder once, and leaves the tab open for you. |
+| **`detached` (interactive tab)** | Everyday terminal workflows | Opens a new tab or window via a terminal surface adapter (`rex`, `tmux`, `zellij`, `ghostty`, or `custom`), waits for the reopened chat to attach, delivers the triggering reminder (plus any same-session reminders that came due while the tab was opening) once, and leaves the tab open for you. |
 | **`supervised` (headless, default)** | Unattended background checks | Runs a single-turn headless process (such as `pi --mode rpc`) under a continuous single-writer lock until the wake turn confirms, then exits cleanly. |
 
 ### Detached Interactive Surface Recipes
@@ -197,7 +197,8 @@ agent-wake config set-resume-launcher claude-ghostty \
   --arg --resume --arg '{session_id}'
 
 # Custom — plug in WezTerm, iTerm2, Kitty, or any script reading JSON v1 on stdin
-# (See docs/protocol.md §6.4 for the exact stdin schema; detach background GUI stdio with >/dev/null 2>&1 &)
+# (See docs/protocol.md §6.4 for the exact stdin schema; detach background GUI stdio with
+# `setsid ... </dev/null >/dev/null 2>&1 &` so it does not keep an extra `/dev/null` drain alive.)
 agent-wake config set-resume-launcher claude-wezterm \
   --harness claude-code \
   --mode detached \

@@ -1,11 +1,10 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -35,9 +34,17 @@ const SCRUBBED_AMBIENT_ENV_VARS: &[&str] = &[
     "AGENT_WAKE_RESUME_LIFELINE_FD",
 ];
 
+fn should_scrub_surface_env(name: &str) -> bool {
+    matches!(name, "TMUX" | "TMUX_PANE" | "TMUX_SESSION" | "ZELLIJ")
+        || name.starts_with("ZELLIJ_")
+        || name.starts_with("REX_")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurfaceLaunchRequest {
     pub launch_id: String,
+    pub delivery_id: u64,
+    pub occurrence_id: String,
     pub cwd: PathBuf,
     pub title: String,
     pub argv: Vec<String>,
@@ -82,6 +89,8 @@ pub trait TerminalSurface: Send + Sync {
 struct CustomSurfaceStdinPayload<'a> {
     protocol_version: u64,
     launch_id: &'a str,
+    delivery_id: u64,
+    occurrence_id: &'a str,
     cwd: String,
     title: &'a str,
     argv: &'a [String],
@@ -230,42 +239,246 @@ fn sanitized_title(title: &str) -> Option<String> {
     }
 }
 
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    mut reader: R,
-) -> (Arc<Mutex<Vec<u8>>>, Arc<AtomicBool>) {
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let done = Arc::new(AtomicBool::new(false));
-    let buf_clone = Arc::clone(&buf);
-    let done_clone = Arc::clone(&done);
-    thread::spawn(move || {
-        let mut chunk = [0u8; 1024];
-        loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if let Ok(mut guard) = buf_clone.lock() {
-                        let remaining = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(guard.len());
-                        if remaining > 0 {
-                            guard.extend_from_slice(&chunk[..n.min(remaining)]);
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        done_clone.store(true, Ordering::Release);
-    });
-    (buf, done)
+struct PrivateTempFile {
+    file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
 }
 
-fn snapshot_captured(buf: Option<&Arc<Mutex<Vec<u8>>>>) -> String {
-    let Some(buf) = buf else {
-        return String::new();
+#[cfg(not(unix))]
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write bounded stdin payload bytes to a private `0o600` temp file and return a strictly
+/// read-only handle (unlinked immediately on Unix) so the child cannot grow the file and
+/// zero temp files remain on disk.
+fn create_readonly_stdin_file(payload: &[u8]) -> std::io::Result<PrivateTempFile> {
+    let dir = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut bytes = [0u8; 16];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|e| std::io::Error::other(format!("getrandom failed: {}", e)))?;
+        let mut hex = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{:02x}", b);
+        }
+        let path = dir.join(format!("agent-wake-surface-in-{}.tmp", hex));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut write_file) => {
+                let write_res = write_file.write_all(payload);
+                drop(write_file);
+                if let Err(e) = write_res {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                let ro_res = File::open(&path);
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&path);
+                match ro_res {
+                    Ok(file) => {
+                        #[cfg(unix)]
+                        return Ok(PrivateTempFile { file });
+                        #[cfg(not(unix))]
+                        return Ok(PrivateTempFile { file, path });
+                    }
+                    Err(e) => {
+                        #[cfg(not(unix))]
+                        let _ = std::fs::remove_file(&path);
+                        return Err(e);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Failed to allocate unique temporary file for terminal surface stdin",
+    ))
+}
+
+#[cfg(unix)]
+struct PipeCapture<R> {
+    reader: Option<R>,
+    captured: Vec<u8>,
+    eof: bool,
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::unix::io::AsRawFd> PipeCapture<R> {
+    fn new(reader: Option<R>) -> Self {
+        if let Some(ref r) = reader {
+            let _ = set_fd_nonblock(r.as_raw_fd(), true);
+        }
+        let eof = reader.is_none();
+        Self {
+            reader,
+            captured: Vec::new(),
+            eof,
+        }
+    }
+
+    fn raw_fd(&self) -> Option<libc::c_int> {
+        if self.eof {
+            None
+        } else {
+            self.reader.as_ref().map(|r| r.as_raw_fd())
+        }
+    }
+
+    fn drain_nonblocking(&mut self) {
+        let Some(ref mut reader) = self.reader else {
+            self.eof = true;
+            return;
+        };
+        let mut scratch = [0u8; 4096];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.reader = None;
+                    break;
+                }
+                Ok(n) => {
+                    if self.captured.len() < MAX_CAPTURED_OUTPUT_BYTES {
+                        let remaining = MAX_CAPTURED_OUTPUT_BYTES - self.captured.len();
+                        let take = n.min(remaining);
+                        self.captured.extend_from_slice(&scratch[..take]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.eof = true;
+                    self.reader = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn into_string(self) -> String {
+        String::from_utf8_lossy(&self.captured).trim().to_string()
+    }
+}
+
+#[cfg(unix)]
+fn set_fd_nonblock(fd: libc::c_int, nonblock: bool) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let new_flags = if nonblock {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
     };
-    let Ok(guard) = buf.lock() else {
-        return String::new();
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn poll_pipes(fds: &[libc::c_int], timeout_ms: libc::c_int) {
+    if fds.is_empty() {
+        thread::sleep(StdDuration::from_millis(timeout_ms.max(1) as u64));
+        return;
+    }
+    let mut pollfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let _ = unsafe {
+        libc::poll(
+            pollfds.as_mut_ptr(),
+            pollfds.len() as libc::nfds_t,
+            timeout_ms,
+        )
     };
-    String::from_utf8_lossy(&guard).trim().to_string()
+}
+
+/// If a custom wrapper exited 0 while leaving a backgrounded descendant attached to stdout or
+/// stderr, hand that still-open pipe read end to a detached `cat >/dev/null` sink so the
+/// descendant never dies from SIGPIPE after `agent-wake` exits AND excess output consumes zero
+/// disk storage. The sink exits automatically on EOF when the last descendant closes the pipe.
+#[cfg(unix)]
+fn handoff_open_pipe_to_null_sink<R: Into<Stdio> + std::os::unix::io::AsRawFd>(reader: R) {
+    use std::os::unix::process::CommandExt;
+
+    if set_fd_nonblock(reader.as_raw_fd(), false).is_err() {
+        return;
+    }
+    let cat_bin = if Path::new("/bin/cat").exists() {
+        "/bin/cat"
+    } else if Path::new("/usr/bin/cat").exists() {
+        "/usr/bin/cat"
+    } else {
+        "cat"
+    };
+    let mut cmd = Command::new(cat_bin);
+    cmd.current_dir("/")
+        .stdin(reader.into())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe (POSIX.1-2008) and isolates the drain sink from
+    // signals sent to `agent-wake`'s process group (e.g. `scheduler stop`).
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    if let Ok(mut sink) = cmd.spawn() {
+        // Reap the sink if `agent-wake` stays resident (e.g. `scheduler start`); for one-shot
+        // `resume run` invocations the OS reparents and reaps `cat` automatically on EOF.
+        let _ = thread::Builder::new()
+            .name("aw-surface-sink-reap".to_string())
+            .spawn(move || {
+                let _ = sink.wait();
+            });
+    }
+}
+
+#[cfg(not(unix))]
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut scratch = [0u8; 4096];
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CAPTURED_OUTPUT_BYTES {
+                        let remaining = MAX_CAPTURED_OUTPUT_BYTES - captured.len();
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&scratch[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&captured).trim().to_string());
+    });
+    rx
 }
 
 fn run_command_bounded(
@@ -277,18 +490,42 @@ fn run_command_bounded(
     timeout: StdDuration,
     should_cancel: &dyn Fn() -> bool,
 ) -> std::result::Result<SurfaceLaunchResult, SurfaceLaunchError> {
+    // Keep the stdin temp file guard alive until the child exits (needed on non-Unix).
+    let _stdin_tmp = if let Some(payload) = stdin_bytes {
+        let tmp = create_readonly_stdin_file(payload).map_err(|e| SurfaceLaunchError {
+            reason: "surface_stdin_write_failed".to_string(),
+            message: format!("Failed to prepare stdin payload for surface: {}", e),
+            exit_code: None,
+        })?;
+        Some(tmp)
+    } else {
+        None
+    };
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
+    if let Some(ref tmp) = _stdin_tmp {
+        let stdin_child = tmp.file.try_clone().map_err(|e| SurfaceLaunchError {
+            reason: "surface_stdin_write_failed".to_string(),
+            message: format!("Failed to clone stdin handle for surface: {}", e),
+            exit_code: None,
+        })?;
+        cmd.stdin(Stdio::from(stdin_child));
     } else {
         cmd.stdin(Stdio::null());
     }
     for key in SCRUBBED_AMBIENT_ENV_VARS {
         cmd.env_remove(key);
+    }
+    for (key, _) in std::env::vars_os() {
+        if let Some(name) = key.to_str()
+            && should_scrub_surface_env(name)
+        {
+            cmd.env_remove(name);
+        }
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -319,111 +556,157 @@ fn run_command_bounded(
         }
     };
 
-    // Drain stdout and stderr concurrently before writing stdin so a surface process
-    // that emits diagnostic output before reading stdin cannot deadlock the pipes.
-    let stdout_pipe = child.stdout.take().map(spawn_bounded_reader);
-    let stderr_pipe = child.stderr.take().map(spawn_bounded_reader);
+    #[cfg(unix)]
+    let (status, stdout, stderr) = {
+        let mut stdout_cap = PipeCapture::new(child.stdout.take());
+        let mut stderr_cap = PipeCapture::new(child.stderr.take());
 
-    // Write stdin payload on a background thread so large payloads that exceed pipe
-    // capacity remain bounded by `timeout` and responsive to `should_cancel()`.
-    let stdin_state = if let Some(payload) = stdin_bytes
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let owned = payload.to_vec();
-        let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let done = Arc::new(AtomicBool::new(false));
-        let err_clone = Arc::clone(&err_slot);
-        let done_clone = Arc::clone(&done);
-        thread::spawn(move || {
-            let res = stdin.write_all(&owned);
-            drop(stdin);
-            if let Err(e) = res
-                && let Ok(mut guard) = err_clone.lock()
-            {
-                *guard = Some(e.to_string());
-            }
-            done_clone.store(true, Ordering::Release);
-        });
-        Some((err_slot, done))
-    } else {
-        None
-    };
-
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if should_cancel() {
+        let status = loop {
+            stdout_cap.drain_nonblocking();
+            stderr_cap.drain_nonblocking();
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if should_cancel() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SurfaceLaunchError {
+                            reason: "surface_launch_canceled".to_string(),
+                            message: "Terminal surface launch was canceled before completion."
+                                .to_string(),
+                            exit_code: None,
+                        });
+                    }
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SurfaceLaunchError {
+                            reason: "surface_spawn_timeout".to_string(),
+                            message: format!(
+                                "Terminal surface executable '{}' did not exit within {}s.",
+                                sanitize_for_display(program),
+                                timeout.as_secs()
+                            ),
+                            exit_code: None,
+                        });
+                    }
+                    let mut fds = Vec::with_capacity(2);
+                    if let Some(fd) = stdout_cap.raw_fd() {
+                        fds.push(fd);
+                    }
+                    if let Some(fd) = stderr_cap.raw_fd() {
+                        fds.push(fd);
+                    }
+                    poll_pipes(&fds, 15);
+                }
+                Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(SurfaceLaunchError {
-                        reason: "surface_launch_canceled".to_string(),
-                        message: "Terminal surface launch was canceled before completion."
-                            .to_string(),
+                        reason: "surface_wait_failed".to_string(),
+                        message: format!("Failed waiting for terminal surface process: {}", e),
                         exit_code: None,
                     });
                 }
-                if start.elapsed() >= timeout {
+            }
+        };
+
+        // Once the surface child has exited, drain any remaining buffered pipe output briefly
+        // without honoring late cancellation (the tab/window is already open on exit 0).
+        let post_exit_deadline = Instant::now() + StdDuration::from_millis(30);
+        loop {
+            stdout_cap.drain_nonblocking();
+            stderr_cap.drain_nonblocking();
+            if stdout_cap.eof && stderr_cap.eof {
+                break;
+            }
+            let now = Instant::now();
+            if now >= post_exit_deadline {
+                break;
+            }
+            let mut fds = Vec::with_capacity(2);
+            if let Some(fd) = stdout_cap.raw_fd() {
+                fds.push(fd);
+            }
+            if let Some(fd) = stderr_cap.raw_fd() {
+                fds.push(fd);
+            }
+            let rem_ms = post_exit_deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .clamp(1, 15) as libc::c_int;
+            poll_pipes(&fds, rem_ms);
+        }
+
+        // If the surface exited 0 while a backgrounded descendant still holds stdout or stderr
+        // open, hand that pipe off to a detached `/dev/null` sink so the descendant never receives
+        // SIGPIPE and cannot grow any temp file on disk.
+        if status.success() {
+            if let Some(open_stdout) = stdout_cap.reader.take() {
+                handoff_open_pipe_to_null_sink(open_stdout);
+            }
+            if let Some(open_stderr) = stderr_cap.reader.take() {
+                handoff_open_pipe_to_null_sink(open_stderr);
+            }
+        }
+
+        (status, stdout_cap.into_string(), stderr_cap.into_string())
+    };
+
+    #[cfg(not(unix))]
+    let (status, stdout, stderr) = {
+        let stdout_rx = child.stdout.take().map(spawn_bounded_reader);
+        let stderr_rx = child.stderr.take().map(spawn_bounded_reader);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if should_cancel() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SurfaceLaunchError {
+                            reason: "surface_launch_canceled".to_string(),
+                            message: "Terminal surface launch was canceled before completion."
+                                .to_string(),
+                            exit_code: None,
+                        });
+                    }
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(SurfaceLaunchError {
+                            reason: "surface_spawn_timeout".to_string(),
+                            message: format!(
+                                "Terminal surface executable '{}' did not exit within {}s.",
+                                sanitize_for_display(program),
+                                timeout.as_secs()
+                            ),
+                            exit_code: None,
+                        });
+                    }
+                    thread::sleep(StdDuration::from_millis(20));
+                }
+                Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(SurfaceLaunchError {
-                        reason: "surface_spawn_timeout".to_string(),
-                        message: format!(
-                            "Terminal surface executable '{}' did not exit within {}s.",
-                            sanitize_for_display(program),
-                            timeout.as_secs()
-                        ),
+                        reason: "surface_wait_failed".to_string(),
+                        message: format!("Failed waiting for terminal surface process: {}", e),
                         exit_code: None,
                     });
                 }
-                thread::sleep(StdDuration::from_millis(20));
             }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SurfaceLaunchError {
-                    reason: "surface_wait_failed".to_string(),
-                    message: format!("Failed waiting for terminal surface process: {}", e),
-                    exit_code: None,
-                });
-            }
-        }
+        };
+        let drain_budget = StdDuration::from_millis(50);
+        let stdout = stdout_rx
+            .and_then(|rx| rx.recv_timeout(drain_budget).ok())
+            .unwrap_or_default();
+        let stderr = stderr_rx
+            .and_then(|rx| rx.recv_timeout(drain_budget).ok())
+            .unwrap_or_default();
+        (status, stdout, stderr)
     };
 
-    // Wait briefly for output/stdin threads to observe EOF, bounded strictly by the
-    // remaining launch deadline (and capped at 100ms post-exit) so a backgrounded
-    // descendant inheriting stdout/stderr can never hang launch completion.
-    let remaining = timeout.saturating_sub(start.elapsed());
-    let drain_budget = remaining.min(StdDuration::from_millis(100));
-    let drain_start = Instant::now();
-    loop {
-        let out_done = stdout_pipe
-            .as_ref()
-            .is_none_or(|(_, d)| d.load(Ordering::Acquire));
-        let err_done = stderr_pipe
-            .as_ref()
-            .is_none_or(|(_, d)| d.load(Ordering::Acquire));
-        let in_done = stdin_state
-            .as_ref()
-            .is_none_or(|(_, d)| d.load(Ordering::Acquire));
-        if out_done && err_done && in_done {
-            break;
-        }
-        if should_cancel() {
-            return Err(SurfaceLaunchError {
-                reason: "surface_launch_canceled".to_string(),
-                message: "Terminal surface launch was canceled before completion.".to_string(),
-                exit_code: None,
-            });
-        }
-        if drain_start.elapsed() >= drain_budget {
-            break;
-        }
-        thread::sleep(StdDuration::from_millis(5));
-    }
-
-    let stdout = snapshot_captured(stdout_pipe.as_ref().map(|(b, _)| b));
-    let stderr = snapshot_captured(stderr_pipe.as_ref().map(|(b, _)| b));
     let exit_code = status.code().unwrap_or(-1);
 
     if !status.success() {
@@ -443,17 +726,6 @@ fn run_command_bounded(
                 detail
             ),
             exit_code: Some(exit_code),
-        });
-    }
-
-    if let Some((err_slot, _)) = &stdin_state
-        && let Ok(guard) = err_slot.lock()
-        && let Some(err_msg) = guard.as_ref()
-    {
-        return Err(SurfaceLaunchError {
-            reason: "surface_stdin_write_failed".to_string(),
-            message: format!("Failed to write JSON payload to surface stdin: {}", err_msg),
-            exit_code: None,
         });
     }
 
@@ -549,6 +821,12 @@ impl TerminalSurface for RexSurface {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TmuxTarget {
+    SessionId(String),
+    SessionName(String),
+}
+
 /// First-party tmux terminal surface adapter.
 ///
 /// Opens a detached window via `tmux [-S <socket>] new-window [-t <session>:] [-n <title>] -c <cwd> [-e K=V]... -- <argv...>`.
@@ -565,15 +843,16 @@ impl TmuxSurface {
         }
     }
 
-    fn resolve_session_from_pane(
+    fn probe_display_message(
         &self,
         socket_path: Option<&str>,
-        pane_id: &str,
+        target: &str,
+        format: &str,
         cwd: &Path,
         timeout: StdDuration,
         should_cancel: &dyn Fn() -> bool,
     ) -> Option<String> {
-        let mut args = Vec::new();
+        let mut args = vec!["-u".to_string()];
         if let Some(socket) = socket_path {
             args.push("-S".to_string());
             args.push(socket.to_string());
@@ -582,8 +861,8 @@ impl TmuxSurface {
             "display-message".to_string(),
             "-p".to_string(),
             "-t".to_string(),
-            pane_id.to_string(),
-            "#{session_name}".to_string(),
+            target.to_string(),
+            format.to_string(),
         ]);
         let probe_timeout = timeout.min(StdDuration::from_secs(2));
         let res = run_command_bounded(
@@ -596,23 +875,61 @@ impl TmuxSurface {
             should_cancel,
         )
         .ok()?;
-        let name = res.stdout.trim();
-        if name.is_empty()
-            || name.len() > MAX_SURFACE_HINT_LEN
-            || name.starts_with('-')
-            || name.chars().any(|c| c == '\0' || c.is_control())
+        let resolved = res.stdout.trim();
+        // Treat empty display-message output (returned with exit 0 by tmux when the target
+        // pane/session is stale) as absent rather than a usable target.
+        if resolved.is_empty()
+            || resolved.len() > MAX_SURFACE_HINT_LEN
+            || resolved.starts_with('-')
+            || resolved.chars().any(|c| c == '\0' || c.is_control())
         {
             None
         } else {
-            Some(name.to_string())
+            Some(resolved.to_string())
         }
+    }
+
+    fn resolve_session_from_pane(
+        &self,
+        socket_path: Option<&str>,
+        pane_id: &str,
+        cwd: &Path,
+        timeout: StdDuration,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        self.probe_display_message(
+            socket_path,
+            pane_id,
+            "#{session_id}",
+            cwd,
+            timeout,
+            should_cancel,
+        )
+    }
+
+    fn resolve_session_name_for_id(
+        &self,
+        socket_path: Option<&str>,
+        session_id: &str,
+        cwd: &Path,
+        timeout: StdDuration,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        self.probe_display_message(
+            socket_path,
+            &format!("{}:", session_id),
+            "#{session_name}",
+            cwd,
+            timeout,
+            should_cancel,
+        )
     }
 
     fn build_args(
         &self,
         req: &SurfaceLaunchRequest,
         socket_path: Option<&str>,
-        target_session: Option<&str>,
+        target_session: Option<&TmuxTarget>,
     ) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(socket) = socket_path {
@@ -621,9 +938,14 @@ impl TmuxSurface {
         }
         args.extend(self.extra_args.iter().cloned());
         args.push("new-window".to_string());
-        if let Some(session) = target_session {
+        if let Some(target) = target_session {
             args.push("-t".to_string());
-            args.push(format!("{}:", session));
+            match target {
+                TmuxTarget::SessionId(id) => args.push(format!("{}:", id)),
+                // Prefix `=` enforces exact session-name matching so `work` never
+                // prefix-matches another session such as `workshop`.
+                TmuxTarget::SessionName(name) => args.push(format!("={}:", name)),
+            }
         }
         if let Some(title) = sanitized_title(&req.title) {
             args.push("-n".to_string());
@@ -636,6 +958,12 @@ impl TmuxSurface {
             args.push(format!("{}={}", k, v));
         }
         args.push("--".to_string());
+        if req.argv.len() == 1 {
+            // tmux executes a single command argument via `sh -c`; wrapping in
+            // `env -- <exe>` ensures >= 2 argv elements so tmux uses direct execvp.
+            args.push("env".to_string());
+            args.push("--".to_string());
+        }
         args.extend(req.argv.iter().cloned());
         args
     }
@@ -654,51 +982,83 @@ impl TerminalSurface for TmuxSurface {
         let ctx = req.surface_context.as_ref();
         let socket_path =
             clean_context_str(ctx, "socket_path", false).filter(|p| Path::new(p).is_absolute());
-        let captured_session = clean_context_str(ctx, "session_name", false)
-            .map(|s| s.to_string())
-            .or_else(|| {
-                let pane_id = clean_context_str(ctx, "pane_id", false)?;
-                self.resolve_session_from_pane(
-                    socket_path,
-                    pane_id,
-                    &req.cwd,
-                    req.spawn_timeout,
-                    should_cancel,
-                )
-            });
+        let captured_session_id = clean_context_str(ctx, "session_id", false);
+        let captured_session_name = clean_context_str(ctx, "session_name", false);
 
-        let primary_args = self.build_args(req, socket_path, captured_session.as_deref());
-        match run_command_bounded(
-            &self.executable,
-            &primary_args,
-            &req.cwd,
-            &[],
-            None,
-            req.spawn_timeout,
-            should_cancel,
-        ) {
-            Ok(res) => Ok(res),
-            Err(err)
-                if captured_session.is_some()
-                    && err.exit_code.is_some()
-                    && err
-                        .message
-                        .to_ascii_lowercase()
-                        .contains("can't find session") =>
-            {
-                let fallback_args = self.build_args(req, socket_path, None);
-                run_command_bounded(
-                    &self.executable,
-                    &fallback_args,
-                    &req.cwd,
-                    &[],
-                    None,
-                    req.spawn_timeout,
-                    should_cancel,
-                )
+        let mut targets: Vec<Option<TmuxTarget>> = Vec::new();
+        if let Some(sid) = captured_session_id {
+            // When both session_id and session_name were captured, verify the ID still
+            // resolves to the captured name before targeting it so a tmux server restart
+            // that reuses `$0` falls back to exact name matching instead of opening in
+            // an unrelated session.
+            let id_matches_name = match captured_session_name {
+                Some(expected_name) => {
+                    self.resolve_session_name_for_id(
+                        socket_path,
+                        sid,
+                        &req.cwd,
+                        req.spawn_timeout,
+                        should_cancel,
+                    )
+                    .as_deref()
+                        == Some(expected_name)
+                }
+                None => true,
+            };
+            if id_matches_name {
+                targets.push(Some(TmuxTarget::SessionId(sid.to_string())));
             }
-            Err(err) => Err(err),
         }
+        if let Some(sname) = captured_session_name {
+            targets.push(Some(TmuxTarget::SessionName(sname.to_string())));
+        }
+        if targets.is_empty()
+            && let Some(pane_id) = clean_context_str(ctx, "pane_id", false)
+            && let Some(resolved) = self.resolve_session_from_pane(
+                socket_path,
+                pane_id,
+                &req.cwd,
+                req.spawn_timeout,
+                should_cancel,
+            )
+        {
+            targets.push(Some(TmuxTarget::SessionId(resolved)));
+        }
+        targets.push(None);
+
+        let mut last_err: Option<SurfaceLaunchError> = None;
+        for (idx, target) in targets.iter().enumerate() {
+            let args = self.build_args(req, socket_path, target.as_ref());
+            match run_command_bounded(
+                &self.executable,
+                &args,
+                &req.cwd,
+                &[],
+                None,
+                req.spawn_timeout,
+                should_cancel,
+            ) {
+                Ok(res) => return Ok(res),
+                Err(err)
+                    if target.is_some()
+                        && idx + 1 < targets.len()
+                        && err.exit_code.is_some()
+                        && err
+                            .message
+                            .to_ascii_lowercase()
+                            .contains("can't find session") =>
+                {
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| SurfaceLaunchError {
+            reason: "surface_spawn_failed".to_string(),
+            message: "tmux launch failed without a recorded error.".to_string(),
+            exit_code: None,
+        }))
     }
 }
 
@@ -918,9 +1278,10 @@ impl TerminalSurface for GhosttySurface {
 
 /// User-configured detached executable/script surface adapter (`--surface custom`).
 ///
-/// Passes a structured JSON object (`protocol_version`, `launch_id`, `cwd`, `title`, `argv`,
-/// `env`, `session_ref`, `consumer_id`, `session_path`, `surface_kind`, `surface_context`) on
-/// stdin and expects exit code `0` within `req.spawn_timeout`.
+/// Passes a structured JSON object (`protocol_version`, `launch_id`, `delivery_id`,
+/// `occurrence_id`, `cwd`, `title`, `argv`, `env`, `session_ref`, `consumer_id`,
+/// `session_path`, `surface_kind`, `surface_context`) on stdin and expects exit code `0`
+/// within `req.spawn_timeout`.
 pub struct CustomSurface {
     executable: String,
     extra_args: Vec<String>,
@@ -948,6 +1309,8 @@ impl TerminalSurface for CustomSurface {
         let payload = CustomSurfaceStdinPayload {
             protocol_version: PROTOCOL_VERSION,
             launch_id: &req.launch_id,
+            delivery_id: req.delivery_id,
+            occurrence_id: &req.occurrence_id,
             cwd: req.cwd.to_string_lossy().to_string(),
             title: &req.title,
             argv: &req.argv,
@@ -1003,6 +1366,8 @@ mod tests {
         env.insert("AGENT_WAKE_PROFILE".to_string(), "default".to_string());
         SurfaceLaunchRequest {
             launch_id: "dln_test123".to_string(),
+            delivery_id: 42,
+            occurrence_id: "occ_test42".to_string(),
             cwd: cwd.to_path_buf(),
             title: "agent-wake: pi (sess-1)".to_string(),
             argv: vec![
@@ -1093,7 +1458,7 @@ mod tests {
 
         let recorded = fs::read_to_string(&log).unwrap();
         assert!(recorded.contains(
-            "[-S][/tmp/tmux-1000/default][new-window][-t][work:][-n][agent-wake: pi (sess-1)][-c]"
+            "[-S][/tmp/tmux-1000/default][new-window][-t][=work:][-n][agent-wake: pi (sess-1)][-c]"
         ));
         assert!(recorded.contains("[-e][AGENT_WAKE_PROFILE=default][-e][AGENT_WAKE_STATE_DIR=/tmp/wake-state][--][/usr/local/bin/pi][--session][/tmp/sess-1.jsonl]"));
     }
@@ -1207,7 +1572,10 @@ mod tests {
         let parsed: Value = serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
         assert_eq!(parsed["protocol_version"], 1);
         assert_eq!(parsed["launch_id"], "dln_test123");
+        assert_eq!(parsed["delivery_id"], 42);
+        assert_eq!(parsed["occurrence_id"], "occ_test42");
         assert_eq!(parsed["consumer_id"], "pi:sess-1");
+        assert_eq!(parsed["session_path"], "/tmp/sess-1.jsonl");
         assert_eq!(parsed["argv"][0], "/usr/local/bin/pi");
         assert_eq!(parsed["surface_context"]["workspace"], "ops");
 
@@ -1274,6 +1642,300 @@ mod tests {
             started.elapsed() < StdDuration::from_secs(2),
             "large unread stdin payload must time out promptly (elapsed: {:?})",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn tmux_surface_prefers_captured_session_id_and_falls_back_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("tmux-fallback.log");
+        let shim = write_shim(
+            tmp.path(),
+            "fake-tmux-fallback",
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do printf '[%s]' \"$a\" >> '{log}'; done\n\
+                 printf '\\n' >> '{log}'\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = 'display-message' ]; then\n\
+                     printf 'stale-name\\n'\n\
+                     exit 0\n\
+                   fi\n\
+                 done\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = '$9:' ]; then\n\
+                     echo \"can't find session: $9\" >&2\n\
+                     exit 1\n\
+                   fi\n\
+                   if [ \"$a\" = '=stale-name:' ]; then\n\
+                     echo \"can't find session: stale-name\" >&2\n\
+                     exit 1\n\
+                   fi\n\
+                 done\n\
+                 exit 0\n",
+                log = log.display()
+            ),
+        );
+
+        let mut ctx = Map::new();
+        ctx.insert(
+            "socket_path".into(),
+            Value::String("/tmp/tmux-1000/default".into()),
+        );
+        ctx.insert("session_id".into(), Value::String("$9".into()));
+        ctx.insert("session_name".into(), Value::String("stale-name".into()));
+        ctx.insert("pane_id".into(), Value::String("%2".into()));
+        let req = sample_request(tmp.path(), Some(ctx));
+        let surface = TmuxSurface::new(Some(shim.to_string_lossy().to_string()), vec![]);
+        surface.launch(&req, &|| false).unwrap();
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "expected display-message verify -> session_id -> exact session_name -> no -t fallback: {}",
+            recorded
+        );
+        assert!(lines[0].contains(
+            "[-u][-S][/tmp/tmux-1000/default][display-message][-p][-t][$9:][#{session_name}]"
+        ));
+        assert!(lines[1].contains("[-t][$9:]"));
+        assert!(lines[2].contains("[-t][=stale-name:]"));
+        assert!(!lines[3].contains("[-t]"));
+    }
+
+    #[test]
+    fn tmux_surface_skips_reused_session_id_when_name_mismatches_and_uses_exact_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("tmux-reused-id.log");
+        // Simulates a tmux server restart where `$0` now belongs to `other`, while the
+        // originally captured session was `work` (now under a different ID).
+        let shim = write_shim(
+            tmp.path(),
+            "fake-tmux-reused-id",
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do printf '[%s]' \"$a\" >> '{log}'; done\n\
+                 printf '\\n' >> '{log}'\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = 'display-message' ]; then\n\
+                     printf 'other\\n'\n\
+                     exit 0\n\
+                   fi\n\
+                 done\n\
+                 exit 0\n",
+                log = log.display()
+            ),
+        );
+
+        let mut ctx = Map::new();
+        ctx.insert(
+            "socket_path".into(),
+            Value::String("/tmp/tmux-1000/default".into()),
+        );
+        ctx.insert("session_id".into(), Value::String("$0".into()));
+        ctx.insert("session_name".into(), Value::String("work".into()));
+        let req = sample_request(tmp.path(), Some(ctx));
+        let surface = TmuxSurface::new(Some(shim.to_string_lossy().to_string()), vec![]);
+        surface.launch(&req, &|| false).unwrap();
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected display-message check followed directly by exact =work: launch: {}",
+            recorded
+        );
+        assert!(lines[0].contains("[display-message][-p][-t][$0:][#{session_name}]"));
+        assert!(
+            lines[1].contains("[new-window][-t][=work:]"),
+            "must skip reused $0 and target exact =work: instead: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn tmux_surface_treats_empty_display_message_as_stale_and_wraps_single_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp.path().join("tmux-empty-pane.log");
+        let shim = write_shim(
+            tmp.path(),
+            "fake-tmux-empty-pane",
+            &format!(
+                "#!/bin/sh\n\
+                 for a in \"$@\"; do printf '[%s]' \"$a\" >> '{log}'; done\n\
+                 printf '\\n' >> '{log}'\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = 'display-message' ]; then\n\
+                     exit 0\n\
+                   fi\n\
+                 done\n\
+                 exit 0\n",
+                log = log.display()
+            ),
+        );
+
+        let mut ctx = Map::new();
+        ctx.insert(
+            "socket_path".into(),
+            Value::String("/tmp/tmux-1000/default".into()),
+        );
+        ctx.insert("pane_id".into(), Value::String("%99".into()));
+        let mut req = sample_request(tmp.path(), Some(ctx));
+        req.argv = vec!["/usr/local/bin/single-arg-agent".to_string()];
+
+        let surface = TmuxSurface::new(Some(shim.to_string_lossy().to_string()), vec![]);
+        surface.launch(&req, &|| false).unwrap();
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected display-message probe followed by new-window"
+        );
+        assert!(lines[0].contains(
+            "[-u][-S][/tmp/tmux-1000/default][display-message][-p][-t][%99][#{session_id}]"
+        ));
+        assert!(
+            !lines[1].contains("[-t]"),
+            "empty display-message stdout must be treated as stale, not passed to -t"
+        );
+        assert!(
+            lines[1].contains("[--][env][--][/usr/local/bin/single-arg-agent]"),
+            "single-element argv must be wrapped with env -- to avoid tmux sh -c: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn surface_env_scrub_matches_multiplexer_vars() {
+        assert!(should_scrub_surface_env("TMUX"));
+        assert!(should_scrub_surface_env("TMUX_PANE"));
+        assert!(should_scrub_surface_env("TMUX_SESSION"));
+        assert!(should_scrub_surface_env("ZELLIJ"));
+        assert!(should_scrub_surface_env("ZELLIJ_SESSION_NAME"));
+        assert!(should_scrub_surface_env("ZELLIJ_PANE_ID"));
+        assert!(should_scrub_surface_env("REX_SESSION"));
+        assert!(should_scrub_surface_env("REX_BLOCK"));
+        assert!(should_scrub_surface_env("REX_SERVER"));
+        assert!(!should_scrub_surface_env("PATH"));
+        assert!(!should_scrub_surface_env("HOME"));
+        assert!(!should_scrub_surface_env("TERM_PROGRAM"));
+    }
+
+    #[test]
+    fn surface_ignores_cancellation_once_child_has_exited_zero() {
+        let tmp = tempfile::tempdir().unwrap();
+        let done_marker = tmp.path().join("child-exited.flag");
+        // Child backgrounds a sleeper holding stdout open so post-exit drain runs for its full
+        // 30ms window, writes its marker right before exiting 0, and our cancel callback returns
+        // true once the marker exists. Launch must still succeed because the child exited 0.
+        let fast = write_shim(
+            tmp.path(),
+            "fake-fast-exit",
+            &format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 sleep 0.2 &\n\
+                 : > '{marker}'\n\
+                 exit 0\n",
+                marker = done_marker.display()
+            ),
+        );
+        let req = sample_request(tmp.path(), None);
+        let surface = CustomSurface::new(fast.to_string_lossy().to_string(), vec![]);
+        let res = surface.launch(&req, &|| done_marker.exists());
+        assert!(
+            res.is_ok(),
+            "expected Ok after child exits 0 even if cancel flips during post-exit drain, got: {:?}",
+            res
+        );
+    }
+
+    #[test]
+    fn custom_surface_backgrounded_descendant_survives_writes_without_sigpipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("descendant-alive.txt");
+        let bg = write_shim(
+            tmp.path(),
+            "fake-bg-writer",
+            &format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 (sleep 0.15; printf 'after-exit-out\\n'; printf 'after-exit-err\\n' >&2; rc=$?; printf 'rc=%d\\n' \"$rc\" > '{marker}') &\n\
+                 exit 0\n",
+                marker = marker.display()
+            ),
+        );
+        let req = sample_request(tmp.path(), None);
+        let surface = CustomSurface::new(bg.to_string_lossy().to_string(), vec![]);
+        let res = surface.launch(&req, &|| false).unwrap();
+        assert_eq!(res.exit_code, 0);
+
+        // Wait for the backgrounded descendant to write after launch() returned and temp handles dropped.
+        let deadline = Instant::now() + StdDuration::from_secs(3);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(StdDuration::from_millis(25));
+        }
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default().trim(),
+            "rc=0",
+            "backgrounded descendant must survive stdout/stderr writes without SIGPIPE"
+        );
+    }
+
+    #[test]
+    fn custom_surface_large_output_is_bounded_and_descendant_large_writes_survive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("large-bg-alive.txt");
+        // Wrapper emits >128 KiB to stdout & stderr before exiting, and a backgrounded
+        // descendant emits another >128 KiB after `launch()` returns (larger than OS pipe buffers).
+        let loud = write_shim(
+            tmp.path(),
+            "fake-loud-wrapper",
+            &format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 dd if=/dev/zero bs=4096 count=36 2>/dev/null | tr '\\0' 'A'\n\
+                 dd if=/dev/zero bs=4096 count=36 2>/dev/null | tr '\\0' 'B' >&2\n\
+                 (\n\
+                   sleep 0.15\n\
+                   dd if=/dev/zero bs=4096 count=36 2>/dev/null | tr '\\0' 'C'\n\
+                   rc1=$?\n\
+                   dd if=/dev/zero bs=4096 count=36 2>/dev/null | tr '\\0' 'D' >&2\n\
+                   rc2=$?\n\
+                   printf 'out=%d err=%d\\n' \"$rc1\" \"$rc2\" > '{marker}'\n\
+                 ) &\n\
+                 exit 0\n",
+                marker = marker.display()
+            ),
+        );
+        let req = sample_request(tmp.path(), None);
+        let surface = CustomSurface::new(loud.to_string_lossy().to_string(), vec![]);
+        let res = surface.launch(&req, &|| false).unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            res.stdout.len() <= MAX_CAPTURED_OUTPUT_BYTES,
+            "stdout capture must stay bounded (got {} bytes)",
+            res.stdout.len()
+        );
+        assert!(
+            res.stderr.len() <= MAX_CAPTURED_OUTPUT_BYTES,
+            "stderr capture must stay bounded (got {} bytes)",
+            res.stderr.len()
+        );
+
+        let deadline = Instant::now() + StdDuration::from_secs(4);
+        while !marker.exists() && Instant::now() < deadline {
+            thread::sleep(StdDuration::from_millis(25));
+        }
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default().trim(),
+            "out=0 err=0",
+            "backgrounded descendant writing >pipe-buffer bytes must survive via detached /dev/null sink"
         );
     }
 }

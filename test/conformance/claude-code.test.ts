@@ -742,3 +742,68 @@ test("[conformance:claude-code-mod] captures surface context and reopens via det
     producer.cleanup();
   }
 });
+
+test("[conformance:claude-code-mod] captures tmux session_id and session_name via display-message without TMUX_SESSION", async () => {
+  const producer = FixtureProducer.create("aw16-cc-tmux-");
+  const workDir = mkdtempSync(join(tmpdir(), "aw16-cc-tmux-work-"));
+  try {
+    const sessionId = "cc-tmux-sess";
+    const bin = ensureAgentWakeBinary();
+    const sharedStore = createSharedModStore();
+    const view = new ClaudeCodeModView(
+      producer,
+      sharedStore,
+      sessionId,
+      30,
+      {
+        TMUX: "/tmp/tmux-1000/default,999,0",
+        TMUX_PANE: "%7",
+      },
+      workDir,
+    );
+    const tmuxCalls: string[][] = [];
+    view.interceptProcessRun = (argv) => {
+      if (argv[0] === "tmux") {
+        tmuxCalls.push(argv);
+        return { exitCode: 0, stdout: "$3 work\n", stderr: "" };
+      }
+      return null;
+    };
+
+    await view.start();
+    await view.poll();
+
+    assert.equal(tmuxCalls.length, 1);
+    assert.deepEqual(tmuxCalls[0], [
+      "tmux",
+      "-u",
+      "-S",
+      "/tmp/tmux-1000/default",
+      "display-message",
+      "-p",
+      "-t",
+      "%7",
+      "#{session_id} #{session_name}",
+    ]);
+
+    const listed = JSON.parse(
+      execFileSync(
+        bin,
+        ["--json", "--state-dir", producer.stateDir, "--profile", producer.profile, "resume", "list"],
+        { env: buildCleanEnv(), encoding: "utf8" },
+      ),
+    ) as { registrations: Array<{ session_ref: { session_id: string }; surface_kind?: string; surface_context?: Record<string, string> }> };
+    const reg = listed.registrations.find((r) => r.session_ref.session_id === sessionId);
+    assert.ok(reg, "expected tmux session registration");
+    assert.equal(reg.surface_kind, "tmux");
+    assert.equal(reg.surface_context?.socket_path, "/tmp/tmux-1000/default");
+    assert.equal(reg.surface_context?.pane_id, "%7");
+    assert.equal(reg.surface_context?.session_id, "$3");
+    assert.equal(reg.surface_context?.session_name, "work");
+
+    await view.close();
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+    producer.cleanup();
+  }
+});

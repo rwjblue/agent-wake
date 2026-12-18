@@ -95,7 +95,7 @@ Then schedule a closed-session reminder from inside your Claude Code chat:
 /agent-wake schedule --resume 4h Recheck deployment health
 ```
 
-Close the tab when you're done. When the reminder fires, Agent Wake opens a new terminal tab for that chat, hands off the wake as soon as the plugin attaches, delivers the reminder once, and leaves the tab open. (In detached mode, launcher `--env` values travel on command argv, so avoid putting secrets in `--env`.)
+Close the tab when you're done. When the reminder fires, Agent Wake opens a new terminal tab for that chat, hands off the wake as soon as the plugin attaches, delivers the reminder (plus any same-session reminders that came due while the tab was opening) once, and leaves the tab open. (In detached mode, launcher `--env` values travel on command argv, so avoid putting secrets in `--env`.)
 
 **Ownership boundary:** Interactive sessions running with this plugin are coordinated through live Agent Wake session leases. Unmanaged Claude Code CLI processes launched without this plugin (or Claude Desktop Code sharing `~/.claude`) sit outside that managed boundary.
 
