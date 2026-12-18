@@ -135,7 +135,7 @@ MCP tool responses return both `content: [{ "type": "text", "text": "<json>" }]`
 | **Durable one-shot reminders** (schedule, list, show, cancel; fires via per-profile scheduler) | **Supported** (`inbox_only` / `notify` / `wake_if_open` data deliveries) | No |
 | **Passive in-app notification** (status badge/toast while idle) | **Unavailable** (`notify_passive: false`) | **Yes** (or external OS notification companion) |
 | **Next-turn context injection** (attaching unread summary on the user's next prompt) | **Unavailable** (`notify_next_turn: false`) | **Yes** (host hook/plugin; **does not count as waking an idle model**) |
-| **Same-chat idle wake** (starting an attributed model turn in an idle open chat without user input) | **Unavailable** (`same_chat_wake: false`) | **Yes** (AW-11 native adapter) |
-| **Closed-session resume** (`resume_if_closed` with operator grant and continuous single-writer exclusion) | **Unavailable** (`closed_session_resume: false`, fails closed with `resume_unsupported`) | **Yes** (AW-12 authorized launcher adapter) |
+| **Same-chat idle wake** (starting an attributed model turn in an idle open chat without user input) | **Unavailable** (`same_chat_wake: false`) | **Yes** (native adapter such as [`packages/pi`](../packages/pi/README.md) or [`packages/claude-code`](../packages/claude-code/README.md)) |
+| **Closed-session resume** (`resume_if_closed` with operator grant and launcher) | **Unavailable** (`closed_session_resume: false`, fails closed with `resume_unsupported`) | **Yes** (configured local launcher; see [`docs/protocol.md` §6.4](protocol.md#64-safe-closed-session-resume--continuous-single-writer-exclusion-frozen-for-aw-12)) |
 
 **Important distinction:** Making an inbox visible on the next human-authored turn (whether via a hook, prompt reminder, or manual pull) is **not** waking an idle model. True idle wake and closed-session resume strictly require a verified native harness adapter.

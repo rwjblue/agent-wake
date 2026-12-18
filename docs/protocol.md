@@ -1,20 +1,22 @@
 # Agent Wake Cross-Harness Delivery Contract
 
-**Status:** Draft specification (AW-07 · [`rwjblue/agent-wake#17`](https://github.com/rwjblue/agent-wake/issues/17))  
-**Protocol version:** `1`  
-**Ratified core runtime:** **Rust CLI + SQLite** (per [AW-08](https://github.com/rwjblue/agent-wake/issues/18); Node/TypeScript Wave 1 probes are adapter evidence, not a second core).  
-**Companion artifacts:**
+**Status:** Frozen v1 specification (`protocol_version: 1`, SQLite `schema_version: 5`; originally drafted in AW-07 · [`rwjblue/agent-wake#17`](https://github.com/rwjblue/agent-wake/issues/17))  
+**Core runtime:** **Rust CLI + SQLite** (Node/TypeScript Wave 1 probes are adapter evidence, not a second core).  
+**Companion docs:**
+- Overview & quickstart: [`README.md`](../README.md)
 - Client capability & evidence matrix (synthesized from Wave 1 reports `docs/clients/*.md`): [`docs/capabilities.md`](capabilities.md)
 - Portable one-shot timer scheduler architecture & OS supervision limits: [`docs/scheduler.md`](scheduler.md)
+- Portable skill & local stdio MCP server: [`docs/mcp.md`](mcp.md)
+- Cross-client conformance suite & shipped native client notes: [`docs/conformance.md`](conformance.md)
 - Machine-readable wire examples and walkthrough traces: [`fixtures/protocol/`](../fixtures/protocol/README.md)
 
 ---
 
 ## Contract Maturity Boundaries
 
-To avoid blocking [AW-08](https://github.com/rwjblue/agent-wake/issues/18) on speculative daemon, multi-adapter, or launcher details, this specification separates **frozen v1 storage/inbox rules** from **provisional wake/timer/resume sections**:
+Every v1 contract surface below is frozen and implemented. Any incompatible wire or storage change requires a `protocol_version` or `schema_version` bump:
 
-| Scope | Sections | Freeze Milestone | What Changes Are Allowed Before Freeze |
+| Scope | Sections | Freeze Milestone | Change Policy |
 | --- | --- | --- | --- |
 | **Frozen — Core Local Inbox Contract** | §§1–2, §4 (direct CLI ownership, canonical publish & idempotency, store incarnation, paging, show, manual ACK, eligibility columns, canonical wire envelope & errors), §7 (local-config authority & untrusted data invariants) | **Frozen for AW-08** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
 | **Frozen — One-Shot Timers & Scheduler** | §6.3 (timer scheduling, idempotent request keys, atomic cancel/fire, downtime/grace, scheduler election) | **Frozen for AW-09** | Wire/schema changes require a `protocol_version` or `schema_version` bump. |
@@ -129,7 +131,7 @@ The following are **never** valid saved-session addresses:
 
 ---
 
-## 3. Capabilities per Client and Mode *(Provisional — refined in AW-10 / AW-16)*
+## 3. Capabilities per Client and Mode *(Frozen — refined in AW-10 / AW-16)*
 
 Capabilities **must** be reported per **client, build, and execution mode**, never collapsed by vendor or product family. The matrix in [`docs/capabilities.md`](capabilities.md) is an **evidence ledger, not a runtime capability allowlist**: adapters report live capabilities at `session.attach` and must default unsafe/unverified modes to passive (`notify` / `inbox_only`).
 
@@ -172,7 +174,7 @@ Two clients may share one canonical `session_ref` namespace **if and only if** b
 AW-08 requires **no resident daemon**. Every local CLI command (`events publish`, `events snapshot`, `events inbox`, `events show`, `events ack`) executes a short, bounded transaction directly against the profile's private SQLite database (`0o700` state directory, `0o600` database/WAL/lock files):
 
 - **SQLite durability & concurrency settings:** `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`. Writes use `BEGIN IMMEDIATE`; read-only queries use read-only connections (`SQLITE_OPEN_READONLY` where supported, never `SQLITE_OPEN_CREATE`).
-- **No conflicting daemon-held lifetime storage lock:** When the optional scheduler/wake service is introduced in AW-09/AW-10, the daemon uses the exact same short `BEGIN IMMEDIATE` SQLite transactions as the CLI. A separate **`scheduler.lock`** elects at most one active resident scheduler loop per profile without blocking direct CLI reads, writes, or one-shot `scheduler tick` recovery sweeps (which coordinate atomically via SQLite `BEGIN IMMEDIATE`).
+- **No conflicting daemon-held lifetime storage lock:** The optional per-profile scheduler uses the exact same short `BEGIN IMMEDIATE` SQLite transactions as the CLI. A separate **`scheduler.lock`** elects at most one active resident scheduler loop per profile without blocking direct CLI reads, writes, or one-shot `scheduler tick` recovery sweeps (which coordinate atomically via SQLite `BEGIN IMMEDIATE`).
 - **Migration serialization & backups:** Schema migrations run only on explicit write/init paths under an exclusive `migrate.lock`, never during read-only queries. Online backups use SQLite backup API / `VACUUM INTO`; restoring a backup into a live profile MUST rotate `store_incarnation_id` so clients holding pre-restore cursors rebaseline explicitly.
 - **Caller-scoped failure exit:** A malformed or unauthorized request returns `ok: false` with a typed error; the **caller** (CLI invocation) exits non-zero, never terminating a running background service.
 
@@ -218,12 +220,12 @@ Over a local Unix socket / named pipe (`transport: "rpc_socket"`), clients run a
   "max_supported_version": 1,
   "service_instance_id": "inst_01j9k8m2n3p4q5r6s7t8u9v0w1",
   "service_generation": 1,
-  "schema_version": 1,
+  "schema_version": 5,
   "store_incarnation_id": "store_01j9k8m0000000000000000000",
   "dedupe_retained_since": "2026-11-15T18:00:00Z",
   "store_health": "ready",
   "daemon_phase": "ready",
-  "features": ["inbox_paging", "one_shot_timers", "wake_leases"]
+  "features": ["inbox_paging", "one_shot_timers", "wake_leases", "resume_grants"]
 }
 ```
 
@@ -491,7 +493,7 @@ The host-neutral wake engine enforces single-owner session leasing, fencing (`st
 3. **Host-side TOCTOU inside a non-atomic submit API:** Synchronous post-await revalidation narrows the window between `wake.mark_dispatching` and `host.submit_wake` to zero awaits on the adapter side, but if the host's own submit call enqueues asynchronously without an atomic busy/draft/session check, the protocol cannot eliminate a race inside the host runtime itself.
 4. **Human-authored vs. synthetic turn attribution for `session.clear_stop`:** Agent Wake persists `session_stopped` across reloads, reconnects, and standby failover, and rejects automatic wake claims while stopped. However, distinguishing a genuine human-typed turn (`source: "human_turn"`) from a synthetic prompt or plugin turn depends entirely on the harness adapter reporting truthful attribution.
 5. **Live session identity, fork/tree switch, and multi-view visibility truth:** Whether a window was forked, switched to another conversation, backgrounded, or detached is known only by the host. If an adapter fails to call `session.rebind` or `session.detach` or fails to check `host.snapshot().session_id` before submitting, the protocol's `binding_revision` and `correlation.session_id` fences only catch mismatches the adapter reports.
-6. **Unmanaged external writers to the same conversation:** Session leases serialize *registered Agent Wake attachments* for a `(harness, host_profile, session_id)` tuple. They cannot exclude an unmanaged CLI process, browser tab, or second host profile writing to the same underlying session storage unless the harness/launcher enforces host-level writer exclusion (addressed in AW-12).
+6. **Unmanaged external writers to the same conversation:** Session leases serialize *registered Agent Wake attachments* for a `(harness, host_profile, session_id)` tuple. They cannot exclude an unmanaged CLI process, browser tab, or second host profile writing to the same underlying session storage unless the harness/launcher enforces host-level writer exclusion (see §6.4).
 7. **Agent comprehension vs. wake confirmation:** Even `payload_marker_observed` or `provider_response_observed` only proves the host started a turn correlated with the wake attempt. Only an explicit `events.ack` (never issued automatically on wake or turn settlement) records that the operator or agent actually handled a delivery.
 
 ---
@@ -509,7 +511,7 @@ The host-neutral wake engine enforces single-owner session leasing, fencing (`st
 
 ### 6.2 Deferral While Busy and Burst Coalescing *(Frozen for AW-10)*
 
-- **Deferral conditions:** Attachments default to fail-closed passive capabilities (`same_chat_wake: false`, `draft_detection: false`, `local_readiness: "unknown"`). Attachments MUST defer wake claims while the host reports: active model turn (`busy`), pending tool approval or interactive dialog (`waiting_approval` / `waiting_form` / `ui_prompt`, including Pi `/model` and `/tree` selector transitions), queued user messages, active prompt preflight, unsent composer draft (or unknown draft state unless the local operator configured `wake_surface_policies[].allow_wake_without_draft_guard: true` for `(harness, host_profile, surface_mode)`), headless visibility unless `wake_surface_policies[].allow_headless_owned: true`, staged revert (`OpenCode`), sibling extension wake reservation (`Pi Symbol.for("pi.idle-wake.v1")`), `session_stopped`, or active rate-limit cooldown.
+- **Deferral conditions:** Attachments default to fail-closed passive capabilities (`same_chat_wake: false`, `draft_detection: false`, `local_readiness: "unknown"`). Attachments MUST defer wake claims while the host reports: active model turn (`busy`), pending tool approval or interactive dialog (`waiting_approval` / `waiting_form` / `ui_prompt`, including Pi `/model` and `/tree` selector transitions), queued user messages, active prompt preflight, unsent composer draft (or unknown draft state unless the local operator configured `wake_surface_policies[].allow_wake_without_draft_guard: true` for `(harness, host_profile, surface_mode)` via `agent-wake config set-wake-surface-policy`), headless visibility unless `wake_surface_policies[].allow_headless_owned: true` (also set via `agent-wake config set-wake-surface-policy`), staged revert (`OpenCode`), sibling extension wake reservation (`Pi Symbol.for("pi.idle-wake.v1")`), `session_stopped`, or active rate-limit cooldown.
 - **Burst coalescing:** If multiple eligible deliveries (`101`, `102`, `103`) are `pending` when an idle attachment claims, one wake attempt covers `delivery_ids: [101, 102, 103]` with **one** attributed wake notice. Coalescing never drops or ACKs individual deliveries and never sweeps another session's pinned deliveries.
 
 ### 6.3 One-Shot Timers: Idempotency, Atomic Cancel/Fire, Expiry, and Downtime *(Frozen for AW-09)*
@@ -571,13 +573,13 @@ All timer operations live in the `timers.*` namespace: `timers.schedule`, `timer
 In addition to the default **`supervised`** headless single-turn mode above, a local launcher profile in `config.json` (`resume_launchers`) may configure **`mode: "detached"`** with a pluggable **terminal surface** (`surface: "rex" | "tmux" | "zellij" | "ghostty" | "custom"`, optional `surface_executable`, `surface_args`, and `attach_timeout_seconds` defaulting to `60`, bounded `1..=900`). Detached mode separates **what agent harness to resume** (`executable` + `args` such as `pi --session '{session_path}'` or `claude --resume '{session_id}'`) from **how to open an interactive terminal tab or window** and return immediately:
 
 1. **Optional opaque surface context capture (`resume.register`):** `session_registrations` stores optional `surface_kind` (e.g. `"rex"`, `"tmux"`, `"zellij"`, `"ghostty"`, `"custom"`) and `surface_context` JSON (bounded to 16 KiB) captured from the live terminal environment (for example `REX_SESSION`/`REX_BLOCK`/`REX_SERVER`, `TMUX`/`TMUX_PANE`/`TMUX_SESSION`, `ZELLIJ_SESSION_NAME`/`ZELLIJ_PANE_ID`, or `TERM_PROGRAM=ghostty`). Core scheduling logic stays terminal-agnostic; only the configured surface adapter interprets `surface_context`.
-2. **Pre-spawn safety gates & launch-in-flight deduplication:** Detached launches enforce the same operator safety gates (`resume_grant_id`, `now <= grace_until`, `session_stopped == false`, `archived == false`, zero active live `session_leases`, non-blocking probe of the registered exclusion lock released before spawn, and atomic hourly `max_launches_per_hour` reservation). Before invoking the surface adapter, the scheduler atomically consumes `resume_grant_id` and records a row in `resume_detached_launches` (`state = 'spawning'`) protected by a partial unique index on `(harness, host_profile, session_id) WHERE state IN ('spawning', 'awaiting_attach')` so concurrent scheduler ticks never open duplicate tabs (`resume.pending` reports `launch_in_flight`).
-3. **Detached surface invocation (zero shell injection, no inherited lifeline/flock fd):** The configured surface adapter receives `{ cwd, title, argv, env, surface_context }` directly (never interpolated through a shell) and must exit `0` within its short spawn timeout (default `15s`):
+2. **Pre-spawn safety gates & launch-in-flight deduplication:** Detached launches enforce the same operator safety gates (`resume_grant_id`, `now <= grace_until`, `session_stopped == false`, `archived == false`, zero active live `session_leases`, non-blocking probe of the registered exclusion lock released before spawn, and atomic hourly `max_launches_per_hour` reservation). Before invoking the surface adapter, the scheduler atomically consumes `resume_grant_id` and records a row in `resume_detached_launches` (`state = 'spawning'`) protected by a partial unique index on `(harness, host_profile, session_id) WHERE state IN ('spawning', 'awaiting_attach')` so concurrent scheduler ticks never open duplicate tabs. While a detached launch is active, `resume.pending` reports `launch_in_flight` for any other due `resume_if_closed` occurrences targeting that same session (the triggering occurrence's grant has already been consumed).
+3. **Detached surface invocation (direct argv, no inherited lifeline/flock fd):** The configured surface adapter receives `{ cwd, title, argv, env, surface_context }` directly (never interpolated through a shell wrapper by Agent Wake) and must exit `0` within its bounded spawn timeout (`timeout_seconds`, which defaults to `15` s when configured via `config set-resume-launcher --mode detached` and is capped at `60` s for detached spawns; hand-written `config.json` entries omitting `timeout_seconds` inherit the config default `120` s capped to `60` s). Because detached adapters pass static launcher `env` entries on command arguments (`env K=V...` or `tmux -e K=V`), do **not** place secrets in launcher `env`. Pass `--surface-executable /abs/path/to/<binary>` whenever a terminal CLI (such as `rex`) is not on the scheduler daemon's `PATH`:
    - **`rex`**: `rex --autostart=false [surface_args...] window new [-s <session_id|block_id>] -c <cwd> [<title>] -- [env K=V...] <argv...>` (setting `REX_SERVER` when captured; retries without `-s` if Rex returns exit code `3`).
-   - **`tmux`**: `tmux [-S <socket_path>] [surface_args...] new-window [-t <session_name>:] [-n <title>] -c <cwd> [-e K=V...] -- <argv...>` (resolving `session_name` from `pane_id` when needed and falling back without `-t` if the session no longer exists).
+   - **`tmux`**: `tmux [-S <socket_path>] [surface_args...] new-window [-t <session_name>:] [-n <title>] -c <cwd> [-e K=V...] -- <argv...>` (resolving `session_name` from `pane_id` via `display-message` when needed and falling back without `-t` if the session no longer exists).
    - **`zellij`**: `zellij [--session <session_name>] [surface_args...] action new-tab --cwd <cwd> [--name <title>]` followed by `zellij [--session <session_name>] [surface_args...] run --in-place --cwd <cwd> [--name <title>] -- [env K=V...] <argv...>`.
-   - **`ghostty`**: OS-aware direct invocation (`ghostty +new-window [--class=...] --working-directory=<cwd> [--title=<title>] -e ...` on Linux; `/usr/bin/open -na Ghostty.app --args --working-directory=<cwd> [--title=<title>] -e ...` on macOS, or an explicit `surface_executable`).
-   - **`custom`**: executes `surface_executable` with `surface_args` in `cwd` and writes a versioned JSON v1 object (`{ protocol_version: 1, surface_kind, cwd, title, argv, env, surface_context, session_ref, consumer_id, launch_id, delivery_id, occurrence_id }`) to stdin so users can plug in WezTerm, iTerm2, Kitty, or any custom terminal wrapper.
+   - **`ghostty`**: OS-aware direct invocation (`ghostty +new-window [--class=...] --working-directory=<cwd> [--title=<title>] -e ...` on Linux; `/usr/bin/open -na Ghostty.app --args --working-directory=<cwd> [--title=<title>] -e ...` on macOS, or an explicit `surface_executable` that returns promptly after opening the window).
+   - **`custom`**: executes `surface_executable` with `surface_args` in `cwd` and writes a versioned JSON v1 object (`{ protocol_version: 1, launch_id, cwd, title, argv, env, session_ref, consumer_id, session_path?, surface_kind?, surface_context? }`) to stdin so users can plug in WezTerm, iTerm2, Kitty, or any custom terminal wrapper. Custom wrappers that launch a background GUI process should detach its stdio (e.g., `setsid ... >/dev/null 2>&1 &`) so the child does not hold Agent Wake's stdout/stderr pipes, which close when the launcher exits.
 4. **Live attach handoff & failure/timeout recovery:**
    - If the surface adapter fails to spawn or exits non-zero, the launch transitions immediately to `launch_failed` (releasing the in-flight lock), logs a diagnostic suppression, and keeps the delivery `pending` (never `interrupted`).
    - If the surface adapter exits `0`, the launch transitions to `awaiting_attach` until `attach_deadline_at` (`now + attach_timeout_seconds`) without holding any OS child lock or blocking scheduler ticks.
@@ -606,7 +608,7 @@ In addition to the default **`supervised`** headless single-turn mode above, a l
    - For **detached interactive** mode, pass `--mode detached --surface <rex|tmux|zellij|ghostty|custom>` (plus optional `--surface-executable`, `--surface-arg`, and `--attach-timeout-seconds`).
 2. **Register saved sessions** (native adapters such as `@rwjblue/pi-agent-wake` and `packages/claude-code` call `resume.register` automatically on open, capturing terminal surface hints when present; verify with `agent-wake resume list`).
 3. **Run the profile scheduler** (`agent-wake scheduler start`) so due `resume_if_closed` timers dispatch on per-session background workers without stalling timer ticks; run `agent-wake resume pending` / `agent-wake resume run` for manual inspection or one-shot dispatch.
-4. **Recover `launched_interrupted` attempts:** If a launched child exits, times out, or is cancelled during `scheduler stop` before confirming its wake, the attempt fails closed in `interrupted` (`wake_interrupted_recovery_required`) and the delivery stays unread in the inbox. Inspect with `agent-wake wake diagnostics`, then explicitly run `agent-wake wake recover --attempt-id <id> --action dismiss` (leave unread in inbox without relaunching) or `--action retry --verified-old-sender-stopped` once you have verified the previous process is gone.
+4. **Recover `launched_interrupted` attempts:** If a launched child exits, times out, or is cancelled during `scheduler stop` before confirming its wake, the attempt fails closed in `interrupted` (`wake_interrupted_recovery_required`) and the delivery stays unread in the inbox. Inspect with `agent-wake wake diagnostics`, then explicitly run `agent-wake wake recover --expected-incarnation <store_incarnation_id> --consumer <consumer_id> --attempt-id <id> --disposition dismiss` (leave unread in inbox without relaunching) or `--disposition retry --verified-old-sender-stopped` once you have verified the previous process is gone.
 
 ---
 
@@ -639,7 +641,7 @@ Authority is determined strictly by **local configuration and invocation boundar
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **Registered producer** (local config maps wrapper/profile → fixed `producer_namespace`, `allowed_consumers[]`, `policy_ceiling <= wake_if_open`) | Allowed strictly within `allowed_consumers` and `policy_ceiling`; `agent-wake:*` forbidden (`reserved_namespace`) | Disallowed by default | **Forbidden** (`resume_unauthorized`) | **Forbidden** | **Forbidden** (producers publish; consumers ACK) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`resume_unauthorized`) |
 | **Bound agent / MCP tool** (launched with fixed local `consumer_id` / `session_ref` binding; unbound callers fail closed with `unbound_caller`) | Scoped to bound `consumer_id` only, capped at `wake_if_open` | Allowed for bound `session_ref` / `consumer_id` only | **Forbidden** unless operator explicitly enabled bounded session grants in local config (never redirects to another `session_ref`) | **Forbidden** | Allowed for bound `consumer_id` (+ matching `session_ref` for pinned items) only | **Forbidden** (`consumer_unauthorized`; pull, ACK, and timers only) | **Forbidden** (`resume_unauthorized`) |
-| **Bound adapter** (local config `bound_adapters` via `--as-bound-adapter` / `AGENT_WAKE_AS_BOUND_ADAPTER`, scoped to `harness`, optional `allowed_consumers[]`, optional `session_ref`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** | **Forbidden** (adapters never ACK; ACK comes from agent/operator pull) | Allowed strictly within bound `harness`, `session_ref`, and `allowed_consumers[]`; `wake.recover` and `operator_clear` **forbidden** | `register` / `unregister` / `list` / `pending` allowed strictly within bound `harness`, `session_ref`, and `allowed_consumers[]` (existing row consumer re-authorized before overwrite); **`resume.claim` forbidden** (`resume_unauthorized`) |
+| **Bound adapter** (local config `bound_adapters`, configured via `agent-wake config set-bound-adapter` and invoked via `--as-bound-adapter` / `AGENT_WAKE_AS_BOUND_ADAPTER`, scoped to `harness`, optional `allowed_consumers[]`, optional `session_ref`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** (`consumer_unauthorized`) | **Forbidden** | **Forbidden** (adapters never ACK; ACK comes from agent/operator pull) | Allowed strictly within bound `harness`, `session_ref`, and `allowed_consumers[]`; `wake.recover` and `operator_clear` **forbidden** | `register` / `unregister` / `list` / `pending` allowed strictly within bound `harness`, `session_ref`, and `allowed_consumers[]` (existing row consumer re-authorized before overwrite); **`resume.claim` forbidden** (`resume_unauthorized`) |
 | **Local operator CLI / internal scheduler** (explicit user invocation or local profile daemon) | Allowed | Allowed | **Allowed** (mints single-use bounded `resume_grant_id`) | **Allowed** (via local host config only, never via event payload) | Allowed | Allowed (`wake.recover`, `operator_clear`, and `config set-*` require `LocalOperatorCli`) | **Allowed** (full `resume.*` including `resume.claim` with server-side exclusive lock verification and supervised `resume run`) |
 
 ---

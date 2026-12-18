@@ -12,5 +12,6 @@ Use disposable `--state-dir` / `AGENT_WAKE_STATE_DIR` roots for local testing.
 Do not modify user-level profiles, push release tags, or publish packages without
 explicit approval.
 
-See [`docs/protocol.md`](docs/protocol.md) for the frozen v1 local inbox contract
-and [`README.md`](README.md) for the disposable five-command walkthrough.
+See [`README.md`](README.md) for the approachable overview and disposable walkthroughs, and [`docs/protocol.md`](docs/protocol.md) (`docs/scheduler.md`, `docs/mcp.md`, `docs/conformance.md`, `docs/capabilities.md`) for the frozen v1 contract and reference docs.
+
+Documentation follows a two-tier split: keep `README.md` and package READMEs (`packages/pi/README.md`, `packages/claude-code/README.md`) approachable, concrete, and scannable for developers; put exact wire schemas, SQLite schema details, locking rules, and protocol invariants under `docs/`.

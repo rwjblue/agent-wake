@@ -65,7 +65,7 @@ The reusable cross-client conformance suite lives under `test/conformance/`:
 - **Confirmation evidence (`host_turn_started` vs `payload_marker_observed`):** Claude Code Mods do not expose raw outbound provider JSON payloads, so `packages/claude-code` reports `confirmation_threshold: "host_turn_started"` and confirms when the first top-level `turn.start` (or `turn.step` fallback) fires after `$.prompt.submit` resolves, passing the core-issued `wake_nonce`, `session_id`, and observed `host_turn_id` to `wake confirm`.
 - **Passive notification only (`notify_next_turn: false`):** `prompt.context` is withheld by `sec-default@builtin` on Team/Enterprise accounts; the plugin displays passive status via `$.ui.status` and relies on explicit inbox reads (`mcp__agent-wake__inbox` or `/agent-wake inbox`).
 - **Interactive terminal only:** Headless `-p` runs, Claude Desktop Code tab (`surface: null`), and SSH/WSL/Cloud surfaces are intentionally skipped so the plugin never wakes a draft-blind or non-terminal surface.
-- **No closed-session resume (`closed_session_resume: false`):** Closed-session resume requires a dedicated single-writer launcher across `~/.claude` and is out of scope for the in-session plugin.
+- **Closed-session resume (`closed_session_resume: false` on the live Mod):** The in-session plugin itself does not spawn processes or reopen chats; deliveries arriving while closed stay durably unread by default. Operators who want closed Claude Code tabs reopened interactively can opt in by configuring a `detached` terminal surface launcher (`agent-wake config set-resume-launcher --mode detached`) and scheduling with `/agent-wake schedule --resume` (see [`packages/claude-code/README.md`](../packages/claude-code/README.md#closed-session-interactive-resume)).
 - **Enterprise `allowManagedModsOnly`:** Organizations enforcing managed-only Mods must install the plugin via managed settings rather than user `--plugin-dir` or personal marketplace install.
 
 ---
@@ -78,7 +78,7 @@ The reusable cross-client conformance suite lives under `test/conformance/`:
 # Build the unchanged agent-wake binary and run all Rust + Pi + conformance checks
 ./scripts/check.sh
 
-# Or run just the cross-client conformance suite (33 tests across fake-harness, pi, claude-code)
+# Or run just the cross-client conformance suite (34 tests across fake-harness, pi, claude-code)
 cargo build --locked
 npm run test:conformance
 ```
