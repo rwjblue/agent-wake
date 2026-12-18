@@ -872,20 +872,35 @@ fn dispatch_inner(
                     "exclusion_key",
                     "exclusion_mechanism",
                     "launcher_id",
+                    "surface_kind",
+                    "surface_context",
                     "archived",
                 ],
             )?;
+            let surface_context = match obj.get("surface_context") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(map)) => Some(map.clone()),
+                Some(_) => {
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidPayload,
+                        "Field 'surface_context' must be a JSON object or null.",
+                    ));
+                }
+            };
+            let exclusion_mechanism = match optional_str(obj, "exclusion_mechanism")? {
+                Some(s) => ExclusionMechanism::from_str(s)?,
+                None => ExclusionMechanism::SqliteDeleteSharedExclusive,
+            };
             let req = ResumeRegisterRequest {
                 session_ref: require_session_ref(obj, "session_ref")?,
                 consumer_id: require_str(obj, "consumer_id")?.to_string(),
                 workspace_path: require_str(obj, "workspace_path")?.to_string(),
-                session_path: require_str(obj, "session_path")?.to_string(),
+                session_path: optional_str(obj, "session_path")?.unwrap_or("").to_string(),
                 exclusion_key: require_str(obj, "exclusion_key")?.to_string(),
-                exclusion_mechanism: ExclusionMechanism::from_str(require_str(
-                    obj,
-                    "exclusion_mechanism",
-                )?)?,
+                exclusion_mechanism,
                 launcher_id: optional_str(obj, "launcher_id")?.map(str::to_string),
+                surface_kind: optional_str(obj, "surface_kind")?.map(str::to_string),
+                surface_context,
                 archived: optional_bool(obj, "archived")?.unwrap_or(false),
             };
             let resp = resume::resume_register(paths, caller, &req, now)?;

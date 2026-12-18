@@ -16,12 +16,13 @@ use crate::error::{ApiError, ErrorCode, Result};
 use crate::jcs::parse_strict_json_bytes;
 use crate::mcp::{McpCapabilities, McpServer};
 use crate::model::{
-    DEFAULT_INBOX_LIMIT, DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+    DEFAULT_DETACHED_SURFACE_SPAWN_TIMEOUT_SECONDS, DEFAULT_INBOX_LIMIT,
+    DEFAULT_RESUME_ATTACH_TIMEOUT_SECONDS, DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS,
     DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR, DEFAULT_TIMER_GRACE_SECONDS, DEFAULT_TIMER_LIST_LIMIT,
     EventInput, ExclusionMechanism, ExpireSpec, LauncherStdinMode, LockHandoffMode,
     MAX_REQUEST_BYTES, MIN_DEDUPE_RETENTION_DAYS, PROTOCOL_VERSION, Policy, PublishInput,
-    ScheduleSpec, ScheduleTimerInput, SessionRef, StoreHealth, TargetScope, TimerPayloadInput,
-    TimerState,
+    ResumeLaunchMode, ScheduleSpec, ScheduleTimerInput, SessionRef, StoreHealth, TargetScope,
+    TerminalSurfaceKind, TimerPayloadInput, TimerState,
 };
 use crate::paths::{ProfilePaths, STATE_DIR_ENV};
 use crate::scheduler::{self, DEFAULT_POLL_INTERVAL_MS, RunOptions};
@@ -614,6 +615,9 @@ pub enum ConfigCommand {
         /// Optional host_profile filter (omit to match any host_profile for --harness).
         #[arg(long)]
         host_profile: Option<String>,
+        /// Launch mode: supervised (default headless single-turn) or detached (interactive terminal surface).
+        #[arg(long, default_value = "supervised")]
+        mode: String,
         /// Absolute path to the trusted local executable.
         #[arg(long)]
         executable: String,
@@ -621,20 +625,32 @@ pub enum ConfigCommand {
         #[arg(long = "arg", allow_hyphen_values = true)]
         args: Vec<String>,
         /// Continuous single-writer exclusion mechanism (sqlite_delete_shared_exclusive or flock_continuous).
-        #[arg(long)]
+        #[arg(long, default_value = "sqlite_delete_shared_exclusive")]
         exclusion_mechanism: String,
-        /// Lock handoff mode (launcher_held_exclusive or inherited_lock_fd).
+        /// Lock handoff mode for supervised launches (launcher_held_exclusive or inherited_lock_fd).
         #[arg(long, default_value = "launcher_held_exclusive")]
         handoff_mode: String,
-        /// Child stdin handling (null or keep_open; use keep_open for RPC harnesses that exit on stdin EOF).
+        /// Child stdin handling for supervised launches (null or keep_open).
         #[arg(long, default_value = "null")]
         stdin_mode: String,
+        /// Terminal surface adapter for detached mode (rex, tmux, zellij, ghostty, or custom).
+        #[arg(long)]
+        surface: Option<String>,
+        /// Absolute path to the terminal surface executable (required for --surface custom; optional override for others).
+        #[arg(long)]
+        surface_executable: Option<String>,
+        /// Extra static argument passed to the terminal surface executable (repeatable).
+        #[arg(long = "surface-arg", allow_hyphen_values = true)]
+        surface_args: Vec<String>,
+        /// Seconds to wait for a detached interactive session to attach after launching the terminal tab.
+        #[arg(long, default_value_t = DEFAULT_RESUME_ATTACH_TIMEOUT_SECONDS)]
+        attach_timeout_seconds: u64,
         /// Static operator-configured environment variable in KEY=VALUE form (repeatable).
         #[arg(long = "env")]
         env: Vec<String>,
-        /// Maximum seconds to supervise a resumed child before terminating it.
-        #[arg(long, default_value_t = DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS)]
-        timeout_seconds: u64,
+        /// Maximum seconds to supervise a child (default 120) or wait for a detached surface spawn (default 15).
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
         /// Maximum launches per hour allowed for this launcher (cost/runaway bound).
         #[arg(long, default_value_t = DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR)]
         max_launches_per_hour: u32,
@@ -1570,11 +1586,16 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                     name,
                     harness,
                     host_profile,
+                    mode,
                     executable,
                     args,
                     exclusion_mechanism,
                     handoff_mode,
                     stdin_mode,
+                    surface,
+                    surface_executable,
+                    surface_args,
+                    attach_timeout_seconds,
                     env,
                     timeout_seconds,
                     max_launches_per_hour,
@@ -1593,17 +1614,33 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                         };
                         parsed_env.insert(k.to_string(), v.to_string());
                     }
+                    let parsed_mode = ResumeLaunchMode::from_str(&mode)?;
+                    let parsed_surface = match surface {
+                        Some(s) => Some(TerminalSurfaceKind::from_str(&s)?),
+                        None => None,
+                    };
+                    let effective_timeout_seconds = timeout_seconds.unwrap_or(match parsed_mode {
+                        ResumeLaunchMode::Supervised => DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+                        ResumeLaunchMode::Detached => {
+                            DEFAULT_DETACHED_SURFACE_SPAWN_TIMEOUT_SECONDS
+                        }
+                    });
                     let launcher_cfg = ResumeLauncherConfig {
                         enabled: !disabled,
                         harness: harness.clone(),
                         host_profile: host_profile.clone(),
+                        mode: parsed_mode,
                         executable: executable.clone(),
                         args,
                         exclusion_mechanism: ExclusionMechanism::from_str(&exclusion_mechanism)?,
                         handoff_mode: LockHandoffMode::from_str(&handoff_mode)?,
                         stdin_mode: LauncherStdinMode::from_str(&stdin_mode)?,
+                        surface: parsed_surface,
+                        surface_executable: surface_executable.clone(),
+                        surface_args,
+                        attach_timeout_seconds,
                         env: parsed_env,
-                        timeout_seconds,
+                        timeout_seconds: effective_timeout_seconds,
                         max_launches_per_hour,
                     };
                     let mut cfg = ProfileConfig::load_optional(&config_path)?;
@@ -1618,13 +1655,19 @@ fn execute(cli: Cli) -> Result<CmdOutput> {
                         "enabled": !disabled,
                         "harness": harness,
                         "host_profile": host_profile,
+                        "mode": parsed_mode.as_str(),
+                        "surface": parsed_surface.map(|s| s.as_str()),
+                        "surface_executable": surface_executable,
+                        "attach_timeout_seconds": attach_timeout_seconds,
                         "executable": executable,
                         "config_path": config_path.display().to_string(),
                     });
                     let human = format!(
-                        "Saved resume launcher '{}' (harness={}, enabled={}) to {}\n",
+                        "Saved resume launcher '{}' (harness={}, mode={}, surface={}, enabled={}) to {}\n",
                         sanitize_for_display(&name),
                         sanitize_for_display(&harness),
+                        parsed_mode,
+                        parsed_surface.map(|s| s.as_str()).unwrap_or("-"),
                         !disabled,
                         config_path.display()
                     );

@@ -10,6 +10,7 @@ import {
   AgentWakeClient,
   AgentWakeError,
   clientConfigFromEnv,
+  detectTerminalSurface,
   type BoundAgentScope,
   type Capabilities,
   type LocalReadiness,
@@ -424,6 +425,7 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
   async function ensureResumeRegistered(b: Binding, throwOnError = false): Promise<void> {
     if (b.handoffMode || b.disposed) return;
     try {
+      const surface = detectTerminalSurface();
       const resp = await client.resumeRegister(
         {
           session_ref: b.sessionRef,
@@ -432,6 +434,12 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
           session_path: canonicalSessionPath(b.sessionFile),
           exclusion_key: b.exclusionKey,
           exclusion_mechanism: EXCLUSION_MECHANISM_SQLITE,
+          ...(surface
+            ? {
+                surface_kind: surface.surface_kind,
+                surface_context: surface.surface_context,
+              }
+            : {}),
         },
         b.abort.signal,
       );
@@ -607,6 +615,13 @@ export default function agentWakeExtension(pi: ExtensionAPI) {
     if (baseline) {
       b.wakeBaselineId = baseline.wake_baseline_id;
       b.unreadCount = baseline.unread_count;
+    }
+    if (
+      Array.isArray(resp.detached_resume_delivery_ids) &&
+      resp.detached_resume_delivery_ids.length > 0
+    ) {
+      b.retryProbeNeeded = true;
+      b.noClaimHighWater = 0;
     }
     if (resp.requires_reopen) {
       markRequiresReopen(b);

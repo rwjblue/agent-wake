@@ -97,10 +97,60 @@ export interface SessionAttachResponse {
   requires_reopen?: boolean;
   handoff_attempt_id?: string | null;
   handoff_attempt?: HandoffAttemptInfo | null;
+  detached_resume_delivery_ids?: number[];
   baselines: Record<string, ConsumerBaseline>;
 }
 
 export type ExclusionMechanism = "sqlite_delete_shared_exclusive" | "flock_continuous";
+
+export interface TerminalSurfaceHint {
+  surface_kind: string;
+  surface_context: Record<string, string>;
+}
+
+export function detectTerminalSurface(
+  env: NodeJS.ProcessEnv = process.env,
+): TerminalSurfaceHint | undefined {
+  const rexSession = env.REX_SESSION?.trim();
+  const rexBlock = env.REX_BLOCK?.trim();
+  if (rexSession || rexBlock) {
+    const ctx: Record<string, string> = {};
+    if (rexSession) ctx.session_id = rexSession;
+    if (rexBlock) ctx.block_id = rexBlock;
+    const rexServer = env.REX_SERVER?.trim();
+    if (rexServer) ctx.server = rexServer;
+    return { surface_kind: "rex", surface_context: ctx };
+  }
+
+  const tmux = env.TMUX?.trim();
+  if (tmux) {
+    const ctx: Record<string, string> = {};
+    const socketPath = tmux.split(",")[0]?.trim();
+    if (socketPath && socketPath.startsWith("/")) ctx.socket_path = socketPath;
+    const tmuxPane = env.TMUX_PANE?.trim();
+    if (tmuxPane) ctx.pane_id = tmuxPane;
+    const tmuxSession = env.TMUX_SESSION?.trim();
+    if (tmuxSession) ctx.session_name = tmuxSession;
+    return { surface_kind: "tmux", surface_context: ctx };
+  }
+
+  const zellijSession = env.ZELLIJ_SESSION_NAME?.trim();
+  const zellij = env.ZELLIJ?.trim();
+  if (zellijSession || zellij) {
+    const ctx: Record<string, string> = {};
+    if (zellijSession) ctx.session_name = zellijSession;
+    const zellijPane = env.ZELLIJ_PANE_ID?.trim();
+    if (zellijPane) ctx.pane_id = zellijPane;
+    return { surface_kind: "zellij", surface_context: ctx };
+  }
+
+  const termProgram = env.TERM_PROGRAM?.trim().toLowerCase();
+  if (termProgram === "ghostty" || env.GHOSTTY_RESOURCES_DIR?.trim()) {
+    return { surface_kind: "ghostty", surface_context: { term_program: "ghostty" } };
+  }
+
+  return undefined;
+}
 
 export interface SessionRegistrationRecord {
   session_ref: SessionRef;
@@ -110,8 +160,11 @@ export interface SessionRegistrationRecord {
   exclusion_key: string;
   exclusion_mechanism: ExclusionMechanism;
   launcher_id?: string | null;
+  surface_kind?: string | null;
+  surface_context?: Record<string, unknown> | null;
   archived: boolean;
-  registered_at: string;
+  registered_at?: string;
+  created_at?: string;
   updated_at: string;
 }
 
@@ -133,6 +186,9 @@ export interface ResumePendingCandidate {
   status: string;
   reason?: string | null;
   launcher_id?: string | null;
+  resolved_launcher_id?: string | null;
+  launch_mode?: "supervised" | "detached" | null;
+  surface_kind?: string | null;
 }
 
 export interface ResumePendingResponse {
@@ -736,10 +792,12 @@ export class AgentWakeClient {
       session_ref: SessionRef;
       consumer_id: string;
       workspace_path: string;
-      session_path: string;
+      session_path?: string;
       exclusion_key: string;
       exclusion_mechanism: ExclusionMechanism;
       launcher_id?: string;
+      surface_kind?: string;
+      surface_context?: Record<string, unknown>;
       archived?: boolean;
     },
     signal?: AbortSignal,
@@ -748,11 +806,13 @@ export class AgentWakeClient {
       session_ref: params.session_ref,
       consumer_id: params.consumer_id,
       workspace_path: params.workspace_path,
-      session_path: params.session_path,
+      session_path: params.session_path ?? "",
       exclusion_key: params.exclusion_key,
       exclusion_mechanism: params.exclusion_mechanism,
     };
     if (params.launcher_id) fields.launcher_id = params.launcher_id;
+    if (params.surface_kind) fields.surface_kind = params.surface_kind;
+    if (params.surface_context) fields.surface_context = params.surface_context;
     if (params.archived !== undefined) fields.archived = params.archived;
     return this.wire<ResumeRegisterResponse>("resume.register", fields, {
       scope: "adapter",

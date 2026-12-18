@@ -386,6 +386,80 @@ CREATE INDEX IF NOT EXISTS idx_resume_launch_log_launcher_time
     ON resume_launch_log (launcher_id, launched_at_unix_ms DESC);
 "#;
 
+const SCHEMA_V5_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS resume_detached_launches (
+    launch_id TEXT PRIMARY KEY,
+    launcher_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL UNIQUE,
+    delivery_id INTEGER NOT NULL,
+    resume_grant_id TEXT NOT NULL,
+    consumer_id TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    host_profile TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    surface_kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'spawning',
+        'awaiting_attach',
+        'attached',
+        'launch_failed',
+        'timed_out',
+        'canceled'
+    )),
+    attach_deadline_at TEXT NOT NULL,
+    attach_deadline_at_ms INTEGER NOT NULL,
+    attached_attachment_id TEXT NULL,
+    error_code TEXT NULL,
+    reason TEXT NULL,
+    surface_exit_code INTEGER NULL,
+    created_at TEXT NOT NULL,
+    created_at_unix_ms INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_resume_detached_launches_active_session
+    ON resume_detached_launches (harness, host_profile, session_id)
+    WHERE state IN ('spawning', 'awaiting_attach');
+
+CREATE INDEX IF NOT EXISTS idx_resume_detached_launches_session_time
+    ON resume_detached_launches (harness, host_profile, session_id, created_at_unix_ms DESC);
+
+CREATE INDEX IF NOT EXISTS idx_resume_detached_launches_deadline
+    ON resume_detached_launches (state, attach_deadline_at_ms)
+    WHERE state IN ('spawning', 'awaiting_attach');
+"#;
+
+fn ensure_schema_v5_columns(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut existing = HashSet::new();
+    {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(session_registrations)")
+            .map_err(|e| map_sqlite_err(e, "inspect session_registrations columns"))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| map_sqlite_err(e, "query session_registrations columns"))?;
+        for r in rows {
+            existing.insert(r.map_err(|e| map_sqlite_err(e, "read session_registrations column"))?);
+        }
+    }
+    if !existing.contains("surface_kind") {
+        tx.execute(
+            "ALTER TABLE session_registrations ADD COLUMN surface_kind TEXT NULL",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "add surface_kind column"))?;
+    }
+    if !existing.contains("surface_context_json") {
+        tx.execute(
+            "ALTER TABLE session_registrations ADD COLUMN surface_context_json TEXT NULL",
+            [],
+        )
+        .map_err(|e| map_sqlite_err(e, "add surface_context_json column"))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct StoreMeta {
     pub schema_version: i32,
@@ -679,6 +753,12 @@ fn apply_migrations_to_current_on_conn(conn: &mut Connection) -> Result<()> {
             .map_err(|e| map_sqlite_err(e, "migrate v3->v4 create tables"))?;
         current_version = 4;
     }
+    if current_version == 4 {
+        ensure_schema_v5_columns(&tx)?;
+        tx.execute_batch(SCHEMA_V5_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "migrate v4->v5 create tables"))?;
+        current_version = 5;
+    }
     if current_version == SCHEMA_VERSION {
         tx.execute(
             "UPDATE store_meta SET schema_version = ?1 WHERE singleton = 1",
@@ -787,6 +867,9 @@ pub fn init_store(paths: &ProfilePaths, now: DateTime<Utc>) -> Result<InitResult
             .map_err(|e| map_sqlite_err(e, "init schema v3"))?;
         tx.execute_batch(SCHEMA_V4_TABLES_SQL)
             .map_err(|e| map_sqlite_err(e, "init schema v4"))?;
+        ensure_schema_v5_columns(&tx)?;
+        tx.execute_batch(SCHEMA_V5_TABLES_SQL)
+            .map_err(|e| map_sqlite_err(e, "init schema v5"))?;
         tx.execute(
             "INSERT INTO store_meta (singleton, schema_version, store_incarnation_id, created_at, dedupe_retained_since) VALUES (1, ?1, ?2, ?3, ?4)",
             params![SCHEMA_VERSION, &incarnation_id, &created_at, &dedupe_floor],
@@ -2207,6 +2290,13 @@ pub fn restore_store(paths: &ProfilePaths, src_path: &Path) -> Result<RestoreRes
             .map_err(|e| map_sqlite_err(e, "clear wake_retry_exemptions on restore"))?;
         tx.execute("DELETE FROM wake_handoffs WHERE consumed_at IS NULL", [])
             .map_err(|e| map_sqlite_err(e, "clear unconsumed wake handoffs on restore"))?;
+        tx.execute(
+            "UPDATE resume_detached_launches \
+             SET state = 'canceled', reason = 'store_restored', updated_at = ?1, finished_at = ?1 \
+             WHERE state IN ('spawning', 'awaiting_attach')",
+            params![&revoked_at],
+        )
+        .map_err(|e| map_sqlite_err(e, "cancel in-flight detached launches on restore"))?;
         tx.commit()
             .map_err(|e| map_sqlite_err(e, "rotate incarnation commit"))?;
         let _ = staging_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -2304,6 +2394,14 @@ pub fn prune_dedupe(
             params![cutoff_ms],
         )
         .map_err(|e| map_sqlite_err(e, "prune expired resume_launch_log"))?;
+    }
+    if meta.schema_version >= 5 {
+        tx.execute(
+            "DELETE FROM resume_detached_launches \
+             WHERE created_at_unix_ms < ?1 AND state NOT IN ('spawning', 'awaiting_attach')",
+            params![cutoff_ms],
+        )
+        .map_err(|e| map_sqlite_err(e, "prune expired resume_detached_launches"))?;
     }
 
     // Only prune receipts whose acceptance AND occurred_at are strictly older than `cutoff_ms`,

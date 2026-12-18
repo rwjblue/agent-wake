@@ -194,6 +194,16 @@ fn attach_ordinary_reopen(
         );
     }
 
+    let detached_resume_delivery_ids = claim_detached_launch_handoff_tx(
+        tx,
+        &req.session_ref,
+        consumer_ids,
+        &attachment_id,
+        session_stopped,
+        now_s,
+        &mut baselines,
+    )?;
+
     Ok(SessionAttachResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: true,
@@ -207,6 +217,7 @@ fn attach_ordinary_reopen(
         session_stopped,
         handoff_attempt_id: None,
         handoff_attempt: None,
+        detached_resume_delivery_ids,
         baselines,
     })
 }
@@ -411,6 +422,16 @@ fn attach_reconnect(
         );
     }
 
+    let detached_resume_delivery_ids = claim_detached_launch_handoff_tx(
+        tx,
+        &req.session_ref,
+        consumer_ids,
+        &prev.attachment_id,
+        lease.session_stopped,
+        now_s,
+        &mut baselines,
+    )?;
+
     Ok(SessionAttachResponse {
         protocol_version: PROTOCOL_VERSION,
         ok: true,
@@ -424,6 +445,7 @@ fn attach_reconnect(
         session_stopped: lease.session_stopped,
         handoff_attempt_id: None,
         handoff_attempt: None,
+        detached_resume_delivery_ids,
         baselines,
     })
 }
@@ -664,8 +686,97 @@ fn attach_resume_handoff(
         session_stopped: false,
         handoff_attempt_id: Some(attempt_id),
         handoff_attempt: Some(handoff_info),
+        detached_resume_delivery_ids: None,
         baselines,
     })
+}
+
+/// If a detached interactive resume launch is currently awaiting attach for `sr`, marks it
+/// `attached`, records the triggering delivery in `wake_retry_exemptions` so the newly attached
+/// interactive session delivers ONLY that wake without replaying older unread backlog, and
+/// returns the handed-off delivery IDs.
+fn claim_detached_launch_handoff_tx(
+    tx: &Transaction<'_>,
+    sr: &SessionRef,
+    consumer_ids: &[String],
+    attachment_id: &str,
+    session_stopped: bool,
+    now_s: &str,
+    baselines: &mut BTreeMap<String, ConsumerBaseline>,
+) -> Result<Option<Vec<u64>>> {
+    let active: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT launch_id, delivery_id, consumer_id \
+             FROM resume_detached_launches \
+             WHERE harness = ?1 AND host_profile = ?2 AND session_id = ?3 \
+               AND state IN ('spawning', 'awaiting_attach') \
+             ORDER BY created_at_unix_ms ASC LIMIT 1",
+            params![&sr.harness, &sr.host_profile, &sr.session_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "lookup active detached launch on attach"))?;
+
+    let Some((launch_id, delivery_id_i64, launch_consumer_id)) = active else {
+        return Ok(None);
+    };
+
+    tx.execute(
+        "UPDATE resume_detached_launches \
+         SET state = 'attached', attached_attachment_id = ?1, updated_at = ?2, finished_at = ?2 \
+         WHERE launch_id = ?3 AND state IN ('spawning', 'awaiting_attach')",
+        params![attachment_id, now_s, &launch_id],
+    )
+    .map_err(|e| map_sqlite_err(e, "mark detached launch attached"))?;
+
+    tx.execute(
+        "UPDATE resume_launch_log \
+         SET outcome = 'detached_attached', finished_at = ?1 \
+         WHERE launch_id = ?2",
+        params![now_s, &launch_id],
+    )
+    .map_err(|e| map_sqlite_err(e, "update detached launch log on attach"))?;
+
+    if session_stopped {
+        return Ok(None);
+    }
+
+    let delivery_id = delivery_id_i64.max(0) as u64;
+    if !consumer_ids.iter().any(|c| c == &launch_consumer_id) {
+        return Ok(None);
+    }
+
+    let pending_unread: bool = tx
+        .query_row(
+            "SELECT 1 FROM deliveries \
+             WHERE delivery_id = ?1 AND consumer_id = ?2 \
+               AND acked_at IS NULL AND wake_status = 'pending'",
+            params![delivery_id_i64, &launch_consumer_id],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| map_sqlite_err(e, "check detached resume delivery eligibility"))?
+        .unwrap_or(false);
+
+    if !pending_unread {
+        return Ok(None);
+    }
+
+    tx.execute(
+        "INSERT INTO wake_retry_exemptions (delivery_id, consumer_id, granted_at) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(delivery_id) DO NOTHING",
+        params![delivery_id_i64, &launch_consumer_id, now_s],
+    )
+    .map_err(|e| map_sqlite_err(e, "grant wake_retry_exemption for detached resume"))?;
+
+    if let Some(baseline) = baselines.get_mut(&launch_consumer_id)
+        && delivery_id <= baseline.wake_baseline_id
+    {
+        baseline.new_unread_count = baseline.new_unread_count.saturating_add(1);
+    }
+
+    Ok(Some(vec![delivery_id]))
 }
 
 fn acquire_or_join_session_lease(

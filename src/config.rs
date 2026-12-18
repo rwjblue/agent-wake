@@ -6,9 +6,11 @@ use std::path::Path;
 
 use crate::error::{ApiError, ErrorCode, Result};
 use crate::model::{
-    DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS, DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR,
-    ExclusionMechanism, LauncherStdinMode, LockHandoffMode, MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS,
-    MAX_RESUME_LAUNCHES_PER_HOUR, MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS, Policy, SessionRef,
+    DEFAULT_RESUME_ATTACH_TIMEOUT_SECONDS, DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+    DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR, ExclusionMechanism, LauncherStdinMode, LockHandoffMode,
+    MAX_RESUME_ATTACH_TIMEOUT_SECONDS, MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS,
+    MAX_RESUME_LAUNCHES_PER_HOUR, MIN_RESUME_ATTACH_TIMEOUT_SECONDS,
+    MIN_RESUME_LAUNCHER_TIMEOUT_SECONDS, Policy, ResumeLaunchMode, SessionRef, TerminalSurfaceKind,
 };
 use crate::paths::{ProfilePaths, open_private_rw, set_file_private_perms};
 use crate::validate::{
@@ -42,6 +44,14 @@ fn default_resume_launcher_timeout_seconds() -> u64 {
     DEFAULT_RESUME_LAUNCHER_TIMEOUT_SECONDS
 }
 
+fn default_resume_attach_timeout_seconds() -> u64 {
+    DEFAULT_RESUME_ATTACH_TIMEOUT_SECONDS
+}
+
+fn default_resume_exclusion_mechanism() -> ExclusionMechanism {
+    ExclusionMechanism::SqliteDeleteSharedExclusive
+}
+
 fn default_resume_max_launches_per_hour() -> u32 {
     DEFAULT_RESUME_MAX_LAUNCHES_PER_HOUR
 }
@@ -56,14 +66,25 @@ pub struct ResumeLauncherConfig {
     pub harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_profile: Option<String>,
+    #[serde(default)]
+    pub mode: ResumeLaunchMode,
     pub executable: String,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default = "default_resume_exclusion_mechanism")]
     pub exclusion_mechanism: ExclusionMechanism,
     #[serde(default)]
     pub handoff_mode: LockHandoffMode,
     #[serde(default)]
     pub stdin_mode: LauncherStdinMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<TerminalSurfaceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surface_args: Vec<String>,
+    #[serde(default = "default_resume_attach_timeout_seconds")]
+    pub attach_timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default = "default_resume_launcher_timeout_seconds")]
@@ -72,6 +93,29 @@ pub struct ResumeLauncherConfig {
     pub max_launches_per_hour: u32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl Default for ResumeLauncherConfig {
+    fn default() -> Self {
+        Self {
+            harness: String::new(),
+            host_profile: None,
+            mode: ResumeLaunchMode::Supervised,
+            executable: String::new(),
+            args: Vec::new(),
+            exclusion_mechanism: default_resume_exclusion_mechanism(),
+            handoff_mode: LockHandoffMode::default(),
+            stdin_mode: LauncherStdinMode::default(),
+            surface: None,
+            surface_executable: None,
+            surface_args: Vec::new(),
+            attach_timeout_seconds: default_resume_attach_timeout_seconds(),
+            env: BTreeMap::new(),
+            timeout_seconds: default_resume_launcher_timeout_seconds(),
+            max_launches_per_hour: default_resume_max_launches_per_hour(),
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -352,6 +396,91 @@ impl ProfileConfig {
                         MAX_RESUME_LAUNCHER_TIMEOUT_SECONDS
                     ),
                 ));
+            }
+            if launcher.attach_timeout_seconds < MIN_RESUME_ATTACH_TIMEOUT_SECONDS
+                || launcher.attach_timeout_seconds > MAX_RESUME_ATTACH_TIMEOUT_SECONDS
+            {
+                return Err(ApiError::new(
+                    ErrorCode::InvalidPayload,
+                    format!(
+                        "Resume launcher '{}' attach_timeout_seconds must be between {} and {}.",
+                        sanitize_for_display(id),
+                        MIN_RESUME_ATTACH_TIMEOUT_SECONDS,
+                        MAX_RESUME_ATTACH_TIMEOUT_SECONDS
+                    ),
+                ));
+            }
+            match launcher.mode {
+                ResumeLaunchMode::Supervised => {
+                    if launcher.surface.is_some()
+                        || launcher.surface_executable.is_some()
+                        || !launcher.surface_args.is_empty()
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Resume launcher '{}' specifies terminal surface options, which are only valid when mode is 'detached'.",
+                                sanitize_for_display(id)
+                            ),
+                        ));
+                    }
+                }
+                ResumeLaunchMode::Detached => {
+                    let Some(surface) = launcher.surface else {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Detached resume launcher '{}' must specify a terminal surface (rex, tmux, zellij, ghostty, or custom).",
+                                sanitize_for_display(id)
+                            ),
+                        ));
+                    };
+                    if surface == TerminalSurfaceKind::Custom
+                        && launcher.surface_executable.is_none()
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Detached resume launcher '{}' with surface 'custom' must specify surface_executable.",
+                                sanitize_for_display(id)
+                            ),
+                        ));
+                    }
+                    if let Some(surface_exe) = &launcher.surface_executable
+                        && (surface_exe.is_empty()
+                            || surface_exe.len() > 4096
+                            || surface_exe.chars().any(|c| c.is_control())
+                            || !Path::new(surface_exe).is_absolute())
+                    {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Resume launcher '{}' surface_executable must be a non-empty absolute path without control characters.",
+                                sanitize_for_display(id)
+                            ),
+                        ));
+                    }
+                    if launcher.surface_args.len() > 64 {
+                        return Err(ApiError::new(
+                            ErrorCode::InvalidPayload,
+                            format!(
+                                "Resume launcher '{}' cannot specify more than 64 surface_args.",
+                                sanitize_for_display(id)
+                            ),
+                        ));
+                    }
+                    for arg in &launcher.surface_args {
+                        if arg.len() > 4096 || arg.chars().any(|c| c == '\0' || c.is_control()) {
+                            return Err(ApiError::new(
+                                ErrorCode::InvalidPayload,
+                                format!(
+                                    "Resume launcher '{}' contains an invalid surface_arg (control char or >4096 bytes).",
+                                    sanitize_for_display(id)
+                                ),
+                            ));
+                        }
+                    }
+                }
             }
             if launcher.max_launches_per_hour == 0
                 || launcher.max_launches_per_hour > MAX_RESUME_LAUNCHES_PER_HOUR

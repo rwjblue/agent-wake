@@ -297,6 +297,12 @@ where
     if !fired.is_empty() || !expired.is_empty() || grants_revoked > 0 {
         tighten_db_sidecar_perms(&paths.db_path)?;
     }
+    drop(conn);
+    drop(_shared_lock);
+
+    // Also sweep any detached interactive launches whose attach timeout has elapsed so both
+    // `scheduler tick` and `scheduler run` release stale in-flight locks cleanly.
+    let _ = crate::resume::sweep_timed_out_detached_launches(paths, now);
 
     Ok(TickResult {
         protocol_version: PROTOCOL_VERSION,
@@ -878,6 +884,7 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
             }
         }
         if !STOP_REQUESTED.load(Ordering::SeqCst) {
+            let _ = crate::resume::sweep_timed_out_detached_launches(paths, now);
             dispatch_ready_resumes(
                 paths,
                 now,
@@ -901,6 +908,11 @@ pub fn run_foreground(paths: &ProfilePaths, opts: RunOptions) -> Result<()> {
         {
             let now_ms = Utc::now().timestamp_millis();
             let remaining = (next_fire_ms - now_ms).max(0) as u64;
+            wait_ms = wait_ms.min(remaining);
+        }
+        if let Ok(Some(next_attach_ms)) = crate::resume::next_detached_attach_deadline_ms(paths) {
+            let now_ms = Utc::now().timestamp_millis();
+            let remaining = (next_attach_ms - now_ms).max(0) as u64;
             wait_ms = wait_ms.min(remaining);
         }
         if let Some(limit) = max_runtime {
@@ -986,7 +998,9 @@ fn dispatch_ready_resumes(
                 &cancel_check,
             ) {
                 Ok(outcome) => {
-                    if outcome.outcome != "launched_confirmed" {
+                    if outcome.outcome != "launched_confirmed"
+                        && outcome.outcome != "detached_launched"
+                    {
                         eprintln!(
                             "agent-wake scheduler resume delivery #{} ({}): {} ({})",
                             outcome.delivery_id,

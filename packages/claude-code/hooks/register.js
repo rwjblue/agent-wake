@@ -70,6 +70,49 @@ function makeCliError(code, message, retryable = false) {
   return err
 }
 
+async function detectTerminalSurface($) {
+  const rexSession = (await $.env.get('REX_SESSION'))?.trim()
+  const rexBlock = (await $.env.get('REX_BLOCK'))?.trim()
+  if (rexSession || rexBlock) {
+    const ctx = {}
+    if (rexSession) ctx.session_id = rexSession
+    if (rexBlock) ctx.block_id = rexBlock
+    const rexServer = (await $.env.get('REX_SERVER'))?.trim()
+    if (rexServer) ctx.server = rexServer
+    return { surfaceKind: 'rex', surfaceContext: ctx }
+  }
+
+  const tmux = (await $.env.get('TMUX'))?.trim()
+  if (tmux) {
+    const ctx = {}
+    const socketPath = tmux.split(',')[0]?.trim()
+    if (socketPath && socketPath.startsWith('/')) ctx.socket_path = socketPath
+    const tmuxPane = (await $.env.get('TMUX_PANE'))?.trim()
+    if (tmuxPane) ctx.pane_id = tmuxPane
+    const tmuxSession = (await $.env.get('TMUX_SESSION'))?.trim()
+    if (tmuxSession) ctx.session_name = tmuxSession
+    return { surfaceKind: 'tmux', surfaceContext: ctx }
+  }
+
+  const zellijSession = (await $.env.get('ZELLIJ_SESSION_NAME'))?.trim()
+  const zellij = (await $.env.get('ZELLIJ'))?.trim()
+  if (zellijSession || zellij) {
+    const ctx = {}
+    if (zellijSession) ctx.session_name = zellijSession
+    const zellijPane = (await $.env.get('ZELLIJ_PANE_ID'))?.trim()
+    if (zellijPane) ctx.pane_id = zellijPane
+    return { surfaceKind: 'zellij', surfaceContext: ctx }
+  }
+
+  const termProgram = (await $.env.get('TERM_PROGRAM'))?.trim().toLowerCase()
+  const ghosttyDir = (await $.env.get('GHOSTTY_RESOURCES_DIR'))?.trim()
+  if (termProgram === 'ghostty' || ghosttyDir) {
+    return { surfaceKind: 'ghostty', surfaceContext: { term_program: 'ghostty' } }
+  }
+
+  return null
+}
+
 async function loadConfig($) {
   const rawBin = (await $.env.get('AGENT_WAKE_BIN')) || 'agent-wake'
   if (rawBin !== 'agent-wake' && !rawBin.startsWith('/')) {
@@ -81,6 +124,7 @@ async function loadConfig($) {
   const boundAdapter = (await $.env.get('AGENT_WAKE_AS_BOUND_ADAPTER')) || undefined
   const pollMs = clampInt(await $.env.get('AGENT_WAKE_CLAUDE_POLL_MS'), DEFAULT_POLL_MS, MIN_POLL_MS, MAX_POLL_MS)
   const leaseTtl = clampInt(await $.env.get('AGENT_WAKE_CLAUDE_LEASE_TTL'), DEFAULT_LEASE_TTL, MIN_LEASE_TTL, MAX_LEASE_TTL)
+  const surface = await detectTerminalSurface($)
 
   // Detect any inherited caller-identity env vars so subprocesses never collide with explicit CLI caller flags.
   const inheritedValues = [
@@ -102,6 +146,7 @@ async function loadConfig($) {
     boundAdapter,
     pollMs,
     leaseTtl,
+    surface,
     scrubInheritedCallerEnv,
   }
 }
@@ -244,6 +289,41 @@ function matchesWakeTurnStart(e, attempt) {
   return PLUGIN_ATTRIBUTION_RE.test(e.text)
 }
 
+async function ensureResumeRegistered($, b, throwOnError = false) {
+  if (!b || !b.alive || b.resumeRegistered) return
+  if (!b.cwd || !b.cwd.startsWith('/')) {
+    if (throwOnError) {
+      throw makeCliError('invalid_payload', 'Workspace path is unavailable; cannot register session for closed-session resume.')
+    }
+    return
+  }
+  const targetId = b.id
+  const args = [
+    'resume', 'register',
+    '--harness', HARNESS,
+    '--host-profile', b.cfg.hostProfile,
+    '--session-id', targetId,
+    '--consumer', b.consumer,
+    '--workspace', b.cwd,
+    '--exclusion-key', `${HARNESS}:${b.cfg.hostProfile}:${targetId}`,
+  ]
+  if (b.cfg.surface?.surfaceKind) {
+    args.push('--surface-kind', b.cfg.surface.surfaceKind)
+    if (b.cfg.surface.surfaceContext && Object.keys(b.cfg.surface.surfaceContext).length > 0) {
+      args.push('--surface-context', JSON.stringify(b.cfg.surface.surfaceContext))
+    }
+  }
+  try {
+    const resp = await runCli($, b, args, { callerMode: 'adapter' })
+    if (!b.alive || b.id !== targetId) return
+    if (resp?.store_incarnation_id) b.storeIncarnationId = resp.store_incarnation_id
+    b.resumeRegistered = true
+  } catch (err) {
+    if (throwOnError) throw err
+    // Best-effort during passive attach before store init or when restricted.
+  }
+}
+
 async function attachSession($, b, readiness, modeOverride) {
   const targetId = b.id
   const targetConsumer = b.consumer
@@ -330,6 +410,9 @@ async function attachSession($, b, readiness, modeOverride) {
     b.unread = baseline.unread_count
   }
   b.lastError = null
+  if (!b.resumeRegistered) {
+    await ensureResumeRegistered($, b)
+  }
   return resp
 }
 
@@ -457,6 +540,7 @@ async function rebindSession($, b, newId, reason) {
   b.id = newId
   b.consumer = `${HARNESS}:${newId}`
   b.continuityToken = null
+  b.resumeRegistered = false
   b.stopped = false
   b.localStopPending = false
   b.localStopReason = null
@@ -1003,7 +1087,7 @@ function commandUsage() {
     '  status                             Show session scope, lease role, unread count, and store health',
     '  inbox [delivery_id]                List unread deliveries or show one delivery (never ACKs)',
     '  ack <id...> | --all                Explicitly acknowledge handled deliveries',
-    '  schedule <delay|rfc3339> <summary> Schedule a one-shot reminder pinned to this chat',
+    '  schedule [--resume] <delay|rfc3339> <summary> Schedule a one-shot reminder pinned to this chat',
     '  timers [--all]                     List scheduled (or all) reminders for this chat',
     '  cancel <timer_id>                  Cancel a scheduled reminder',
     '  stop                               Pause automatic wakes for this chat',
@@ -1039,7 +1123,11 @@ async function handleSchedule($, b, params, callerMode) {
   args.push('--summary', summary)
   args.push('--subject-ref', typeof params.subject_ref === 'string' && params.subject_ref.trim() ? params.subject_ref.trim() : 'reminder')
   args.push('--kind', typeof params.kind === 'string' && params.kind.trim() ? params.kind.trim() : 'timer.reminder')
-  if (typeof params.policy === 'string' && params.policy.trim()) args.push('--policy', params.policy.trim())
+  const policy = typeof params.policy === 'string' && params.policy.trim() ? params.policy.trim() : null
+  if (policy === 'resume_if_closed') {
+    await ensureResumeRegistered($, b, true)
+  }
+  if (policy) args.push('--policy', policy)
   if (Number.isSafeInteger(params.grace_seconds) && params.grace_seconds >= 0) args.push('--grace-seconds', String(params.grace_seconds))
   if (Number.isSafeInteger(params.expire_after_seconds) && params.expire_after_seconds >= 0) args.push('--expire-after-seconds', String(params.expire_after_seconds))
   if (params.allow_late_open_wake === true) args.push('--allow-late-open-wake')
@@ -1193,11 +1281,18 @@ async function runSlashCommand($, b, rawArgs) {
   }
 
   if (sub === 'schedule') {
-    if (parts.length < 3) return `Usage: /${COMMAND} schedule <delay|rfc3339> <summary>`
-    const when = parts[1]
-    const summary = parts.slice(2).join(' ')
+    const rest = parts.slice(1)
+    let policy
+    if (rest[0] === '--resume') {
+      policy = 'resume_if_closed'
+      rest.shift()
+    }
+    if (rest.length < 2) return `Usage: /${COMMAND} schedule [--resume] <delay|rfc3339> <summary>`
+    const when = rest[0]
+    const summary = rest.slice(1).join(' ')
     const isAbs = /^\d{4}-\d{2}-\d{2}T/.test(when)
     const params = isAbs ? { fire_at: when, summary } : { delay: when, summary }
+    if (policy) params.policy = policy
     const resp = await handleSchedule($, b, params, 'operator')
     return `Scheduled ${resp.timer_id} for ${resp.fire_at} (policy: ${resp.requested_policy}).`
   }
@@ -1316,13 +1411,19 @@ export function register(on) {
     }
 
     const cfg = await loadConfig($)
+    const rawCwd = (typeof e?.cwd === 'string' && e.cwd.startsWith('/'))
+      ? e.cwd
+      : (await $.env.get('PWD'))
+    const cwd = (typeof rawCwd === 'string' && rawCwd.startsWith('/')) ? rawCwd : null
     const b = {
       id,
       consumer: `${HARNESS}:${id}`,
+      cwd,
       cfg,
       alive: true,
       storeIncarnationId: null,
       continuityToken: null,
+      resumeRegistered: false,
       attachment: null,
       stopped: false,
       localStopPending: false,
@@ -1362,7 +1463,7 @@ export function register(on) {
           fire_at: { type: 'string', minLength: 1, maxLength: 64 },
           subject_ref: { type: 'string', minLength: 1, maxLength: 256 },
           kind: { type: 'string', minLength: 1, maxLength: 64 },
-          policy: { type: 'string', enum: ['wake_if_open', 'notify', 'inbox_only'] },
+          policy: { type: 'string', enum: ['wake_if_open', 'resume_if_closed', 'notify', 'inbox_only'] },
           grace_seconds: { type: 'integer', minimum: 0 },
           expire_after_seconds: { type: 'integer', minimum: 0 },
           allow_late_open_wake: { type: 'boolean' },

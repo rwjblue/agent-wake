@@ -24,6 +24,7 @@ import {
   AgentWakeError,
   buildChildEnv,
   clientConfigFromEnv,
+  detectTerminalSurface,
 } from "../../packages/pi/client.ts";
 import {
   PiSessionSharedLock,
@@ -385,4 +386,67 @@ test("verifyInheritedFlockFd accepts an open regular file fd and rejects closed 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("detectTerminalSurface detects Rex, tmux, Zellij, Ghostty, and respects priority", () => {
+  assert.equal(detectTerminalSurface({}), undefined);
+
+  assert.deepEqual(
+    detectTerminalSurface({
+      REX_SESSION: "sess-abc",
+      REX_BLOCK: "blk-1",
+      REX_SERVER: "http://127.0.0.1:8123",
+      TMUX: "/tmp/tmux-1000/default,123,0",
+    }),
+    {
+      surface_kind: "rex",
+      surface_context: {
+        session_id: "sess-abc",
+        block_id: "blk-1",
+        server: "http://127.0.0.1:8123",
+      },
+    },
+  );
+
+  assert.deepEqual(
+    detectTerminalSurface({
+      TMUX: "/tmp/tmux-1000/default,123,0",
+      TMUX_PANE: "%4",
+      TMUX_SESSION: "dev",
+    }),
+    {
+      surface_kind: "tmux",
+      surface_context: {
+        socket_path: "/tmp/tmux-1000/default",
+        pane_id: "%4",
+        session_name: "dev",
+      },
+    },
+  );
+
+  assert.deepEqual(
+    detectTerminalSurface({
+      ZELLIJ_SESSION_NAME: "work",
+      ZELLIJ_PANE_ID: "3",
+    }),
+    {
+      surface_kind: "zellij",
+      surface_context: {
+        session_name: "work",
+        pane_id: "3",
+      },
+    },
+  );
+
+  assert.deepEqual(
+    detectTerminalSurface({
+      TERM_PROGRAM: "ghostty",
+    }),
+    {
+      surface_kind: "ghostty",
+      surface_context: {
+        term_program: "ghostty",
+      },
+    },
+  );
 });

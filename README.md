@@ -96,14 +96,73 @@ rm -rf "$AGENT_WAKE_STATE_DIR"
 
 ## Closed-Session Resume (Operator Setup)
 
-When you schedule an operator-authorized reminder with `--policy resume_if_closed`, Agent Wake can reopen the exact saved conversation once if you have closed it—and defer safely whenever that conversation is still open, busy, locked by another view, stopped, archived, missing, rate-limited, or past its grace window:
+When you schedule an operator-authorized reminder with `--policy resume_if_closed` (or `/agent-wake schedule --resume ...`), Agent Wake can reopen the exact saved conversation once if you have closed it—and defer safely whenever that conversation is still open, busy, locked by another view, stopped, archived, missing, rate-limited, or past its grace window.
 
-1. **Configure a local launcher** for your harness with `agent-wake config set-resume-launcher` (use `--stdin-mode keep_open` for RPC harnesses like `pi --mode rpc` that exit on stdin EOF; see [`packages/pi/README.md`](packages/pi/README.md#closed-session-resume-setup) for a copy-pasteable Pi command).
-2. **Register saved sessions** (native adapters register automatically when you open a saved chat; inspect with `agent-wake resume list` and `agent-wake resume pending`).
+Two launcher modes are supported:
+
+- **`supervised` (default):** runs a headless single-turn child (e.g. `pi --mode rpc --session '{session_path}'` with `--stdin-mode keep_open`) under a continuous OS writer lock until the wake turn confirms and exits.
+- **`detached` (interactive):** opens a real interactive terminal tab/window via a pluggable terminal surface adapter (`rex`, `tmux`, `zellij`, `ghostty`, or `custom`), returns immediately, waits up to `--attach-timeout-seconds` (default `60`) for the reopened chat to attach via the normal live handshake, delivers the triggering wake once, and leaves the tab open for you.
+
+### Detached Interactive Surface Recipes
+
+Native Pi and Claude Code adapters automatically capture your terminal surface context (`REX_SESSION`, `TMUX`, `ZELLIJ_SESSION_NAME`, `TERM_PROGRAM=ghostty`) when registering a session. Pick the surface you use and configure a detached launcher once:
+
+```bash
+CLAUDE_BIN="$(command -v claude)"   # or PI_BIN="$(command -v pi)"
+
+# Rex — opens a new Rex window in the captured session (falls back to default if stale)
+agent-wake config set-resume-launcher claude-rex \
+  --harness claude-code \
+  --mode detached \
+  --surface rex \
+  --attach-timeout-seconds 60 \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume --arg '{session_id}'
+
+# tmux — opens a new window in the captured tmux session (falls back if session gone)
+agent-wake config set-resume-launcher claude-tmux \
+  --harness claude-code \
+  --mode detached \
+  --surface tmux \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume --arg '{session_id}'
+
+# Zellij — opens a new tab in the captured Zellij session and runs the agent in-place
+agent-wake config set-resume-launcher claude-zellij \
+  --harness claude-code \
+  --mode detached \
+  --surface zellij \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume --arg '{session_id}'
+
+# Ghostty — opens a new Ghostty window in the session workspace
+# (Linux uses `ghostty +new-window`; macOS uses `/usr/bin/open -na Ghostty.app --args ...`)
+agent-wake config set-resume-launcher claude-ghostty \
+  --harness claude-code \
+  --mode detached \
+  --surface ghostty \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume --arg '{session_id}'
+
+# Custom — plugs in WezTerm, iTerm2, Kitty, or any script reading JSON v1 on stdin:
+#   { protocol_version: 1, surface_kind, cwd, title, argv, env, surface_context }
+agent-wake config set-resume-launcher claude-wezterm \
+  --harness claude-code \
+  --mode detached \
+  --surface custom \
+  --surface-executable /abs/path/to/open-wezterm-tab.sh \
+  --executable "$CLAUDE_BIN" \
+  --arg --resume --arg '{session_id}'
+```
+
+For Pi, use `--harness pi --executable "$(command -v pi)" --arg --session --arg '{session_path}'` (plus `-e /abs/path/to/@rwjblue/pi-agent-wake` if not installed globally).
+
+1. **Configure a local launcher** for your harness with `agent-wake config set-resume-launcher` (see the detached recipes above, or [`packages/pi/README.md`](packages/pi/README.md#closed-session-resume-setup) for supervised headless Pi RPC).
+2. **Register saved sessions** (native Pi and Claude Code adapters register automatically when you open a saved chat; inspect with `agent-wake resume list` and `agent-wake resume pending`).
 3. **Run the profile scheduler** (`agent-wake scheduler start`), or invoke `agent-wake resume run` for a one-shot pass.
-4. **Recover `interrupted` launches:** If a resumed child crashes, times out, or is cancelled by `agent-wake scheduler stop` before confirming its wake, Agent Wake fails closed (`interrupted`) and leaves the delivery unread. Inspect with `agent-wake wake diagnostics` and resolve with `agent-wake wake recover --attempt-id <id> --action dismiss` (or `--action retry --verified-old-sender-stopped`).
+4. **Inspect or recover failures:** Detached surface launch failures and attach timeouts leave the delivery unread (`pending`) and record clear diagnostics in `agent-wake wake diagnostics` without stranding an `interrupted` attempt. For supervised headless launches that crash or time out before confirmation, inspect with `agent-wake wake diagnostics` and resolve with `agent-wake wake recover --attempt-id <id> --action dismiss` (or `--action retry --verified-old-sender-stopped`).
 
-See [`docs/protocol.md`](docs/protocol.md) §6.4 for the frozen closed-session resume contract and single-writer exclusion rules.
+See [`docs/protocol.md`](docs/protocol.md) §6.4 for the closed-session resume contract, detached surface adapter interface, and single-writer exclusion rules.
 
 ## Portable Skill and Local Stdio MCP Server
 
