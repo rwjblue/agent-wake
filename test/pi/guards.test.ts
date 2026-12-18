@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -409,17 +410,46 @@ test("detectTerminalSurface detects Rex, tmux, Zellij, Ghostty, and respects pri
   );
 
   assert.deepEqual(
-    detectTerminalSurface({
-      TMUX: "/tmp/tmux-1000/default,123,0",
-      TMUX_PANE: "%4",
-      TMUX_SESSION: "dev",
-    }),
+    detectTerminalSurface(
+      {
+        TMUX: "/tmp/tmux-1000/default,123,0",
+        TMUX_PANE: "%4",
+      },
+      {
+        resolveTmuxSession: ({ socketPath, paneId }) => {
+          assert.equal(socketPath, "/tmp/tmux-1000/default");
+          assert.equal(paneId, "%4");
+          return { session_id: "$2", session_name: "dev" };
+        },
+      },
+    ),
     {
       surface_kind: "tmux",
       surface_context: {
         socket_path: "/tmp/tmux-1000/default",
         pane_id: "%4",
+        session_id: "$2",
         session_name: "dev",
+      },
+    },
+  );
+
+  // Even if TMUX_SESSION is absent and tmux query fails, socket_path and pane_id are still captured cleanly.
+  assert.deepEqual(
+    detectTerminalSurface(
+      {
+        TMUX: "/tmp/nonexistent-tmux-socket-aw,123,0",
+        TMUX_PANE: "%4",
+      },
+      {
+        resolveTmuxSession: () => undefined,
+      },
+    ),
+    {
+      surface_kind: "tmux",
+      surface_context: {
+        socket_path: "/tmp/nonexistent-tmux-socket-aw",
+        pane_id: "%4",
       },
     },
   );
@@ -449,4 +479,53 @@ test("detectTerminalSurface detects Rex, tmux, Zellij, Ghostty, and respects pri
       },
     },
   );
+});
+
+test("detectTerminalSurface queries live tmux session_id and session_name without TMUX_SESSION", (t) => {
+  const probe = spawnSync("tmux", ["-V"], { encoding: "utf8" });
+  if (probe.status !== 0) {
+    t.skip("tmux not available on PATH");
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "aw-pi-tmux-"));
+  const socketPath = join(dir, "tmux.sock");
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.TMUX;
+  delete cleanEnv.TMUX_PANE;
+  try {
+    execFileSync("tmux", ["-u", "-S", socketPath, "new-session", "-d", "-s", "café work", "sleep 30"], {
+      env: cleanEnv,
+    });
+    const paneId = execFileSync("tmux", ["-u", "-S", socketPath, "list-panes", "-t", "=café work", "-F", "#{pane_id}"], {
+      env: cleanEnv,
+      encoding: "utf8",
+    }).trim();
+    const expectedSessionId = execFileSync(
+      "tmux",
+      ["-u", "-S", socketPath, "display-message", "-p", "-t", paneId, "#{session_id}"],
+      { env: cleanEnv, encoding: "utf8" },
+    ).trim();
+
+    const detected = detectTerminalSurface({
+      TMUX: `${socketPath},12345,0`,
+      TMUX_PANE: paneId,
+    });
+    assert.deepEqual(detected, {
+      surface_kind: "tmux",
+      surface_context: {
+        socket_path: socketPath,
+        pane_id: paneId,
+        session_id: expectedSessionId,
+        session_name: "café work",
+      },
+    });
+  } finally {
+    try {
+      execFileSync("tmux", ["-S", socketPath, "kill-server"], { env: cleanEnv, stdio: "ignore" });
+    } catch {
+      // ignore
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

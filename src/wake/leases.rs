@@ -94,6 +94,7 @@ pub fn session_attach(
             &consumer_ids,
             &caps_json,
             &store_incarnation_id,
+            now,
             &now_s,
             &lease_exp_s,
             lease_exp_ms,
@@ -135,6 +136,7 @@ fn attach_ordinary_reopen(
     consumer_ids: &[String],
     caps_json: &str,
     store_incarnation_id: &str,
+    now: DateTime<Utc>,
     now_s: &str,
     lease_exp_s: &str,
     lease_exp_ms: i64,
@@ -196,10 +198,12 @@ fn attach_ordinary_reopen(
 
     let detached_resume_delivery_ids = claim_detached_launch_handoff_tx(
         tx,
+        store_incarnation_id,
         &req.session_ref,
         consumer_ids,
         &attachment_id,
         session_stopped,
+        now,
         now_s,
         &mut baselines,
     )?;
@@ -424,10 +428,12 @@ fn attach_reconnect(
 
     let detached_resume_delivery_ids = claim_detached_launch_handoff_tx(
         tx,
+        store_incarnation_id,
         &req.session_ref,
         consumer_ids,
         &prev.attachment_id,
         lease.session_stopped,
+        now,
         now_s,
         &mut baselines,
     )?;
@@ -692,15 +698,20 @@ fn attach_resume_handoff(
 }
 
 /// If a detached interactive resume launch is currently awaiting attach for `sr`, marks it
-/// `attached`, records the triggering delivery in `wake_retry_exemptions` so the newly attached
-/// interactive session delivers ONLY that wake without replaying older unread backlog, and
-/// returns the handed-off delivery IDs.
+/// `attached`, hands off the triggering delivery plus any other eligible same-session
+/// `resume_if_closed` deliveries whose active unexpired grants were deferred while that launch
+/// was in flight (consuming those grants so closing the reopened tab never opens a second tab),
+/// records them in `wake_retry_exemptions` without replaying unrelated older unread backlog,
+/// and returns the sorted handed-off delivery IDs.
+#[allow(clippy::too_many_arguments)]
 fn claim_detached_launch_handoff_tx(
     tx: &Transaction<'_>,
+    store_incarnation_id: &str,
     sr: &SessionRef,
     consumer_ids: &[String],
     attachment_id: &str,
     session_stopped: bool,
+    now: DateTime<Utc>,
     now_s: &str,
     baselines: &mut BTreeMap<String, ConsumerBaseline>,
 ) -> Result<Option<Vec<u64>>> {
@@ -717,7 +728,7 @@ fn claim_detached_launch_handoff_tx(
         .optional()
         .map_err(|e| map_sqlite_err(e, "lookup active detached launch on attach"))?;
 
-    let Some((launch_id, delivery_id_i64, launch_consumer_id)) = active else {
+    let Some((launch_id, trigger_delivery_id_i64, launch_consumer_id)) = active else {
         return Ok(None);
     };
 
@@ -741,42 +752,119 @@ fn claim_detached_launch_handoff_tx(
         return Ok(None);
     }
 
-    let delivery_id = delivery_id_i64.max(0) as u64;
-    if !consumer_ids.iter().any(|c| c == &launch_consumer_id) {
-        return Ok(None);
+    let mut handoff_targets: BTreeMap<u64, String> = BTreeMap::new();
+
+    if consumer_ids.iter().any(|c| c == &launch_consumer_id) {
+        let pending_unread: bool = tx
+            .query_row(
+                "SELECT 1 FROM deliveries \
+                 WHERE delivery_id = ?1 AND consumer_id = ?2 \
+                   AND acked_at IS NULL AND wake_status = 'pending'",
+                params![trigger_delivery_id_i64, &launch_consumer_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| map_sqlite_err(e, "check detached resume delivery eligibility"))?
+            .unwrap_or(false);
+        if pending_unread && trigger_delivery_id_i64 > 0 {
+            handoff_targets.insert(trigger_delivery_id_i64 as u64, launch_consumer_id);
+        }
     }
 
-    let pending_unread: bool = tx
-        .query_row(
-            "SELECT 1 FROM deliveries \
-             WHERE delivery_id = ?1 AND consumer_id = ?2 \
-               AND acked_at IS NULL AND wake_status = 'pending'",
-            params![delivery_id_i64, &launch_consumer_id],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| map_sqlite_err(e, "check detached resume delivery eligibility"))?
-        .unwrap_or(false);
-
-    if !pending_unread {
-        return Ok(None);
-    }
-
-    tx.execute(
-        "INSERT INTO wake_retry_exemptions (delivery_id, consumer_id, granted_at) \
-         VALUES (?1, ?2, ?3) \
-         ON CONFLICT(delivery_id) DO NOTHING",
-        params![delivery_id_i64, &launch_consumer_id, now_s],
-    )
-    .map_err(|e| map_sqlite_err(e, "grant wake_retry_exemption for detached resume"))?;
-
-    if let Some(baseline) = baselines.get_mut(&launch_consumer_id)
-        && delivery_id <= baseline.wake_baseline_id
+    // Also hand off all other eligible same-session `resume_if_closed` deliveries whose
+    // active, unexpired, within-grace grants were deferred while this detached launch was
+    // in flight, consuming their grants so closing this tab never triggers a duplicate launch.
+    let now_ms = now.timestamp_millis();
+    let mut deferred_grants: Vec<(String, u64, String)> = Vec::new();
     {
-        baseline.new_unread_count = baseline.new_unread_count.saturating_add(1);
+        let mut stmt = tx
+            .prepare(
+                "SELECT g.grant_id, d.delivery_id, d.consumer_id \
+                 FROM resume_grants g \
+                 JOIN timers t ON t.timer_id = g.timer_id \
+                 JOIN deliveries d ON d.occurrence_id = g.occurrence_id \
+                 WHERE g.state = 'active' \
+                   AND g.store_incarnation_id = ?1 \
+                   AND g.pinned_harness = ?2 \
+                   AND g.pinned_host_profile = ?3 \
+                   AND g.pinned_session_id = ?4 \
+                   AND g.grant_expires_at_unix_ms >= ?5 \
+                   AND t.grace_until_unix_ms >= ?5 \
+                   AND d.target_kind = 'session' \
+                   AND d.pinned_harness = ?2 \
+                   AND d.pinned_host_profile = ?3 \
+                   AND d.pinned_session_id = ?4 \
+                   AND d.effective_policy = 'resume_if_closed' \
+                   AND d.acked_at IS NULL \
+                   AND d.wake_status = 'pending' \
+                 ORDER BY d.delivery_id ASC",
+            )
+            .map_err(|e| map_sqlite_err(e, "prepare deferred detached resume handoff lookup"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    store_incarnation_id,
+                    &sr.harness,
+                    &sr.host_profile,
+                    &sr.session_id,
+                    now_ms,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| map_sqlite_err(e, "query deferred detached resume handoff candidates"))?;
+        for r in rows {
+            let (grant_id, did_i64, cid) =
+                r.map_err(|e| map_sqlite_err(e, "read deferred detached resume handoff row"))?;
+            if did_i64 > 0 && consumer_ids.iter().any(|c| c == &cid) {
+                deferred_grants.push((grant_id, did_i64 as u64, cid));
+            }
+        }
     }
 
-    Ok(Some(vec![delivery_id]))
+    for (grant_id, did, cid) in deferred_grants {
+        let consumed = tx
+            .execute(
+                "UPDATE resume_grants SET state = 'consumed', consumed_at = ?1 \
+                 WHERE grant_id = ?2 AND state = 'active'",
+                params![now_s, &grant_id],
+            )
+            .map_err(|e| map_sqlite_err(e, "consume deferred detached resume grant on handoff"))?;
+        if consumed == 1 {
+            handoff_targets.insert(did, cid);
+        }
+    }
+
+    if handoff_targets.is_empty() {
+        return Ok(None);
+    }
+
+    let mut handed_off = Vec::with_capacity(handoff_targets.len());
+    for (delivery_id, cid) in handoff_targets {
+        let inserted = tx
+            .execute(
+                "INSERT INTO wake_retry_exemptions (delivery_id, consumer_id, granted_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(delivery_id) DO NOTHING",
+                params![delivery_id as i64, &cid, now_s],
+            )
+            .map_err(|e| map_sqlite_err(e, "grant wake_retry_exemption for detached resume"))?;
+
+        if inserted > 0
+            && let Some(baseline) = baselines.get_mut(&cid)
+            && delivery_id <= baseline.wake_baseline_id
+        {
+            baseline.new_unread_count = baseline.new_unread_count.saturating_add(1);
+        }
+        handed_off.push(delivery_id);
+    }
+
+    Ok(Some(handed_off))
 }
 
 fn acquire_or_join_session_lease(

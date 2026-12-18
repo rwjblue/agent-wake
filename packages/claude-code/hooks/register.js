@@ -89,8 +89,24 @@ async function detectTerminalSurface($) {
     if (socketPath && socketPath.startsWith('/')) ctx.socket_path = socketPath
     const tmuxPane = (await $.env.get('TMUX_PANE'))?.trim()
     if (tmuxPane) ctx.pane_id = tmuxPane
-    const tmuxSession = (await $.env.get('TMUX_SESSION'))?.trim()
-    if (tmuxSession) ctx.session_name = tmuxSession
+    try {
+      const tmuxArgs = ['tmux', '-u']
+      if (ctx.socket_path) tmuxArgs.push('-S', ctx.socket_path)
+      tmuxArgs.push('display-message', '-p')
+      if (tmuxPane) tmuxArgs.push('-t', tmuxPane)
+      tmuxArgs.push('#{session_id} #{session_name}')
+      const out = await $.process.run(tmuxArgs, { cwd: '/', timeoutMs: 2_000 })
+      if (out && out.exitCode === 0 && typeof out.stdout === 'string') {
+        const line = out.stdout.replace(/\r?\n$/, '')
+        const sep = line.indexOf(' ')
+        const sessionId = (sep >= 0 ? line.slice(0, sep) : line).trim()
+        const sessionName = (sep >= 0 ? line.slice(sep + 1) : '').trim()
+        if (sessionId) ctx.session_id = sessionId
+        if (sessionName) ctx.session_name = sessionName
+      }
+    } catch {
+      // Best-effort tmux session lookup; fall back to socket_path/pane_id if tmux is unavailable.
+    }
     return { surfaceKind: 'tmux', surfaceContext: ctx }
   }
 

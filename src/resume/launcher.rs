@@ -749,7 +749,7 @@ fn run_detached_candidate(
     // can acquire its normal live lock without contention.
     drop(probe_lock);
 
-    let (launch_id, initial_deadline_s) = match reservation {
+    let (launch_id, _initial_deadline_s) = match reservation {
         DetachedReservation::Reserved {
             launch_id,
             attach_deadline_at,
@@ -806,6 +806,8 @@ fn run_detached_candidate(
 
     let req = SurfaceLaunchRequest {
         launch_id: launch_id.clone(),
+        delivery_id: cand.delivery_id,
+        occurrence_id: cand.occurrence_id.clone(),
         cwd: PathBuf::from(&reg.workspace_path),
         title,
         argv,
@@ -834,19 +836,18 @@ fn run_detached_candidate(
                 done_now + Duration::seconds(launcher_cfg.attach_timeout_seconds as i64),
             );
             let updated_deadline_s = format_utc_rfc3339_ms(updated_deadline);
-            let final_deadline_s = mark_detached_launch_awaiting_attach(
+            let awaiting_deadline = mark_detached_launch_awaiting_attach(
                 paths,
                 &launch_id,
                 res.exit_code,
                 done_now,
                 &updated_deadline_s,
                 updated_deadline.timestamp_millis(),
-            )?
-            .unwrap_or(initial_deadline_s);
+            )?;
 
             base_out.outcome = "detached_launched".to_string();
             base_out.launch_id = Some(launch_id);
-            base_out.attach_deadline_at = Some(final_deadline_s);
+            base_out.attach_deadline_at = awaiting_deadline;
             base_out.child_exit_code = Some(res.exit_code);
             Ok(base_out)
         }
